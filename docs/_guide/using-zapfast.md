@@ -593,6 +593,10 @@ so and the same button answers. A computer without a camera, or with one another
 program is using, still takes part in a video call: you see the other side, and
 your camera stays off.
 
+Use **Pop out call window** to move the call into its own window. It opens at a
+3:4 size, and you can drag your self-view anywhere within that window. On
+Hyprland, the pop-out opens as a floating window automatically.
+
 Your picture follows the connection. A call starts at a moderate quality and
 rises to 720p at 25 frames a second while the other side reports a clean
 connection; when it reports loss, or receives much less than ZapFast sends, or
