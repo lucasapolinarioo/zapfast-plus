@@ -24,6 +24,8 @@ const SURFACE: &str = "zapfast-call-surface";
 const PADDING: f32 = 24.0;
 /// Tighter padding inside the detached floating call window.
 const POPOUT_PADDING: f32 = 14.0;
+/// Space to leave between our self-view and the pop-out edge.
+const PREVIEW_MARGIN: f32 = 6.0;
 /// Initial 3:4 size of the detached floating call window.
 const POPOUT_SIZE: Vec2 = vec2(390.0, 520.0);
 /// Smallest size the detached floating call window allows.
@@ -497,24 +499,11 @@ fn own_preview(
     {
         let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
         let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(&image)).size();
-        let margin = 6.0;
-        let movement_area = if popout {
-            area.expand(POPOUT_PADDING)
-        } else {
-            area
-        };
-        let bounds = movement_area.shrink(margin);
-        let default_pos = egui::pos2(
-            (bounds.right() - size.x).max(bounds.left()),
-            (bounds.top() + 48.0).min((bounds.bottom() - size.y).max(bounds.top())),
-        );
+        let bounds = preview_movement_bounds(area, popout);
+        let default_pos = preview_default_pos(bounds, size);
         let id = ui.id().with(("call-local-preview-area", popout));
-        let preview = egui::Area::new(id)
-            .order(egui::Order::Foreground)
-            .movable(true)
-            .constrain_to(bounds)
-            .default_pos(default_pos)
-            .show(ui.ctx(), |preview_ui| {
+        let preview =
+            movable_preview_area(id, bounds, default_pos, size).show(ui.ctx(), |preview_ui| {
                 let (at, _) = preview_ui.allocate_exact_size(size, egui::Sense::hover());
                 let texture = call_texture(
                     preview_ui,
@@ -543,6 +532,36 @@ fn own_preview(
             egui::CursorIcon::Grab
         });
     }
+}
+
+fn preview_movement_bounds(area: Rect, popout: bool) -> Rect {
+    let movement_area = if popout {
+        area.expand(POPOUT_PADDING)
+    } else {
+        area
+    };
+    movement_area.shrink(PREVIEW_MARGIN)
+}
+
+fn preview_default_pos(bounds: Rect, size: Vec2) -> egui::Pos2 {
+    egui::pos2(
+        (bounds.right() - size.x).max(bounds.left()),
+        (bounds.top() + 48.0).min((bounds.bottom() - size.y).max(bounds.top())),
+    )
+}
+
+fn movable_preview_area(
+    id: egui::Id,
+    bounds: Rect,
+    default_pos: egui::Pos2,
+    size: Vec2,
+) -> egui::Area {
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .default_size(size)
+        .movable(true)
+        .constrain_to(bounds)
+        .default_pos(default_pos)
 }
 
 /// Lays `add` out as a row of `height` along the bottom of `area` and
@@ -1523,6 +1542,78 @@ mod tests {
             mirror_uv_x(crop),
             Rect::from_min_max(egui::pos2(0.8, 0.1), egui::pos2(0.2, 0.9))
         );
+    }
+
+    #[test]
+    fn popout_starts_at_three_to_four_and_preview_can_use_its_full_surface() {
+        assert_eq!(POPOUT_SIZE, vec2(390.0, 520.0));
+        assert_eq!(POPOUT_SIZE.x / POPOUT_SIZE.y, 0.75);
+
+        let window = Rect::from_min_size(egui::Pos2::ZERO, POPOUT_SIZE);
+        let video_area = window.shrink(POPOUT_PADDING);
+        assert_eq!(
+            preview_movement_bounds(video_area, true),
+            window.shrink(PREVIEW_MARGIN)
+        );
+    }
+
+    #[test]
+    fn the_main_call_preview_stays_inside_its_video_area() {
+        let area = Rect::from_min_size(egui::pos2(24.0, 30.0), vec2(800.0, 600.0));
+        assert_eq!(
+            preview_movement_bounds(area, false),
+            area.shrink(PREVIEW_MARGIN)
+        );
+    }
+
+    #[test]
+    fn popout_preview_can_be_dragged_to_any_edge_without_leaving_the_window() {
+        let ctx = egui::Context::default();
+        let window = Rect::from_min_size(egui::Pos2::ZERO, POPOUT_SIZE);
+        let bounds = window.shrink(PREVIEW_MARGIN);
+        let size = vec2(80.0, 100.0);
+        let start = egui::pos2(bounds.right() - size.x, bounds.top() + 48.0);
+        let id = egui::Id::new("call-preview-drag-test");
+
+        let draw = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            };
+            let mut sample = (Rect::NOTHING, false);
+            let mut output = ctx.run_ui(input, |ui| {
+                let area =
+                    movable_preview_area(id, bounds, start, size).show(ui.ctx(), |preview_ui| {
+                        preview_ui.allocate_exact_size(size, egui::Sense::hover());
+                    });
+                sample = (area.response.rect, area.response.dragged());
+            });
+            output.textures_delta.clear();
+            sample
+        };
+
+        let (initial, _) = draw(Vec::new());
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(initial.center())]);
+        draw(vec![press(initial.center(), true)]);
+        let destination = egui::pos2(12.0, 508.0);
+        let (while_dragging, dragging) = draw(vec![egui::Event::PointerMoved(destination)]);
+        draw(vec![press(destination, false)]);
+        let (moved, _) = draw(Vec::new());
+
+        assert!(dragging, "the preview area starts a drag");
+        assert_ne!(while_dragging.min, initial.min, "drag moves the self-view");
+        assert_eq!(
+            moved.min, while_dragging.min,
+            "the preview stays at its drop position"
+        );
+        assert!(bounds.contains_rect(moved), "{moved:?} leaves {bounds:?}");
     }
 
     #[test]

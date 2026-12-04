@@ -38,21 +38,23 @@ fn app_class() -> Option<String> {
 }
 
 fn register_runtime_rule(class: &str) -> bool {
-    let class_pattern = format!("^{}$", regex_literal(class));
-    let Some(class_literal) = lua_string_literal(&class_pattern) else {
+    let Some(code) = runtime_rule_code(class) else {
         return false;
     };
-    let Some(title_literal) = lua_string_literal(&format!(".*{POP_OUT_TITLE_SUFFIX}$")) else {
-        return false;
-    };
-    let code = format!(
-        "hl.window_rule({{ name = \"{RULE_NAME}\", match = {{ class = {class_literal}, initial_title = {title_literal} }}, float = true }})"
-    );
     let Ok(output) = Command::new("hyprctl").args(["eval", &code]).output() else {
         return false;
     };
 
     output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok"
+}
+
+fn runtime_rule_code(class: &str) -> Option<String> {
+    let class_pattern = format!("^{}$", regex_literal(class));
+    let class_literal = lua_string_literal(&class_pattern)?;
+    let title_literal = lua_string_literal(&format!(".*{POP_OUT_TITLE_SUFFIX}$"))?;
+    Some(format!(
+        "hl.window_rule({{ name = \"{RULE_NAME}\", match = {{ class = {class_literal}, initial_title = {title_literal} }}, float = true }})"
+    ))
 }
 
 fn regex_literal(value: &str) -> String {
@@ -110,27 +112,9 @@ fn watch_for_call_popout() {
                 let Ok(event) = event else {
                     break;
                 };
-                let Some(payload) = event.strip_prefix("openwindow>>") else {
+                let Some(address) = popout_window_address(&event) else {
                     continue;
                 };
-                let mut fields = payload.splitn(4, ',');
-                let Some(address) = fields.next() else {
-                    continue;
-                };
-                let _workspace = fields.next();
-                let _window_class = fields.next();
-                let Some(title) = fields.next() else {
-                    continue;
-                };
-                if !title.ends_with(POP_OUT_TITLE_SUFFIX) {
-                    continue;
-                }
-                let Some(hex_address) = address.strip_prefix("0x") else {
-                    continue;
-                };
-                if hex_address.is_empty() || !hex_address.chars().all(|c| c.is_ascii_hexdigit()) {
-                    continue;
-                }
 
                 if !dispatch_window("setfloating", &format!("address:{address}")) {
                     log::debug!("[CALL] Hyprland did not float the pop-out window");
@@ -147,4 +131,66 @@ fn dispatch_window(dispatcher: &str, args: &str) -> bool {
         .is_ok_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok"
         })
+}
+
+fn popout_window_address(event: &str) -> Option<&str> {
+    let payload = event.strip_prefix("openwindow>>")?;
+    let mut fields = payload.splitn(4, ',');
+    let address = fields.next()?;
+    let _workspace = fields.next()?;
+    let _window_class = fields.next()?;
+    let title = fields.next()?;
+    if !title.ends_with(POP_OUT_TITLE_SUFFIX) {
+        return None;
+    }
+    let hex_address = address.strip_prefix("0x")?;
+    if hex_address.is_empty() || !hex_address.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_rule_matches_the_exact_app_class_and_call_window_title() {
+        assert_eq!(
+            runtime_rule_code("org.zapfast.App").as_deref(),
+            Some(
+                r#"hl.window_rule({ name = "zapfast-call-popout-floating", match = { class = "^org\\.zapfast\\.App$", initial_title = ".* — ZapFast Plus$" }, float = true })"#
+            )
+        );
+        assert!(runtime_rule_code("zapfast\nwindow").is_none());
+    }
+
+    #[test]
+    fn runtime_rule_string_escaping_keeps_user_text_inside_a_lua_string() {
+        assert_eq!(
+            lua_string_literal("a\\b\"c").as_deref(),
+            Some(r#""a\\b\"c""#)
+        );
+        assert_eq!(regex_literal("app.name[1]"), r"app\.name\[1\]");
+    }
+
+    #[test]
+    fn only_valid_popout_open_events_match_the_fallback() {
+        assert_eq!(
+            popout_window_address("openwindow>>0x123abc,2,org.zapfast.App,Contact — ZapFast Plus"),
+            Some("0x123abc")
+        );
+        assert_eq!(
+            popout_window_address("openwindow>>0x123,2,org.zapfast.App,Other window"),
+            None
+        );
+        assert_eq!(
+            popout_window_address("openwindow>>0xZZZ,2,org.zapfast.App,Call — ZapFast Plus"),
+            None
+        );
+        assert_eq!(
+            popout_window_address("activewindow>>0x123,2,org.zapfast.App,Call — ZapFast Plus"),
+            None
+        );
+    }
 }
