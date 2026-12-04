@@ -15372,7 +15372,7 @@ fn is_user_input(event: &egui::Event) -> bool {
 /// xdg-activation request, and Hyprland focuses the window for it when
 /// `misc:focus_on_activate` is on, as Omarchy sets it: a window in a special
 /// workspace then opens that workspace over what the user is doing (#530).
-fn hyprland(signature: bool, desktop: Option<&str>) -> bool {
+pub(crate) fn hyprland(signature: bool, desktop: Option<&str>) -> bool {
     signature
         && desktop.is_some_and(|desktop| {
             desktop

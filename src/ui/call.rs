@@ -24,8 +24,8 @@ const SURFACE: &str = "zapfast-call-surface";
 const PADDING: f32 = 24.0;
 /// Tighter padding inside the detached floating call window.
 const POPOUT_PADDING: f32 = 14.0;
-/// Initial size of the detached floating call window.
-const POPOUT_DEFAULT_SIZE: Vec2 = vec2(520.0, 380.0);
+/// Initial 3:4 size of the detached floating call window.
+const POPOUT_SIZE: Vec2 = vec2(390.0, 520.0);
 /// Smallest size the detached floating call window allows.
 const POPOUT_MIN_SIZE: Vec2 = vec2(320.0, 240.0);
 /// The round controls along the bottom.
@@ -128,7 +128,8 @@ fn popout(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
     };
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size(POPOUT_DEFAULT_SIZE)
+        .with_app_id(fastframe_desktop::desktop_entry("zapfast"))
+        .with_inner_size(POPOUT_SIZE)
         .with_min_inner_size(POPOUT_MIN_SIZE)
         .with_resizable(true)
         .with_decorations(true)
@@ -149,7 +150,9 @@ fn popout(app: &mut App, ctx: &egui::Context, call: &CallUpdate) {
             .show(ui, |ui| {
                 let screen = ui.max_rect();
                 let inner = screen.shrink(POPOUT_PADDING);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                // Keep the UI clip at the full client area so the local
+                // preview can be dragged into the pop-out's padding too.
+                ui.scope_builder(egui::UiBuilder::new().max_rect(screen), |ui| {
                     let picture = picture.as_deref();
                     let who = Who {
                         peer: &peer,
@@ -276,7 +279,7 @@ fn live(
         egui::Image::new((texture, at.size())).paint_at(ui, at);
     }
     // Our own camera sits in the top corner at its own shape.
-    own_preview(ui, app, call, palette, area);
+    own_preview(ui, app, call, palette, area, popout);
     if remote.is_none() {
         ui.vertical_centered(|ui| {
             ui.add_space(area.height() * 0.16);
@@ -480,33 +483,65 @@ fn corner_buttons(
 }
 
 /// Our own camera, in the top corner at its own shape.
-fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette, area: Rect) {
+fn own_preview(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    area: Rect,
+    popout: bool,
+) {
     if call.video
         && call.camera_on
         && let Some(image) = app.call_local_frame.clone()
     {
         let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
         let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(&image)).size();
-        let at = Rect::from_min_size(egui::pos2(area.right() - size.x, area.top() + 48.0), size);
-        let texture = call_texture(
-            ui,
-            &mut app.call_local_texture,
-            "zapfast-call-local",
-            &image,
+        let margin = 6.0;
+        let movement_area = if popout {
+            area.expand(POPOUT_PADDING)
+        } else {
+            area
+        };
+        let bounds = movement_area.shrink(margin);
+        let default_pos = egui::pos2(
+            (bounds.right() - size.x).max(bounds.left()),
+            (bounds.top() + 48.0).min((bounds.bottom() - size.y).max(bounds.top())),
         );
-        egui::Image::new((texture, size))
-            .uv(mirror_uv_x(Rect::from_min_max(
-                egui::pos2(0.0, 0.0),
-                egui::pos2(1.0, 1.0),
-            )))
-            .corner_radius(CornerRadius::same(12))
-            .paint_at(ui, at);
-        ui.painter().rect_stroke(
-            at,
-            CornerRadius::same(12),
-            egui::Stroke::new(1.0, palette.outline),
-            egui::StrokeKind::Outside,
-        );
+        let id = ui.id().with(("call-local-preview-area", popout));
+        let preview = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .movable(true)
+            .constrain_to(bounds)
+            .default_pos(default_pos)
+            .show(ui.ctx(), |preview_ui| {
+                let (at, _) = preview_ui.allocate_exact_size(size, egui::Sense::hover());
+                let texture = call_texture(
+                    preview_ui,
+                    &mut app.call_local_texture,
+                    "zapfast-call-local",
+                    &image,
+                );
+                egui::Image::new((texture, size))
+                    .uv(mirror_uv_x(Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        egui::pos2(1.0, 1.0),
+                    )))
+                    .corner_radius(CornerRadius::same(12))
+                    .paint_at(preview_ui, at);
+                preview_ui.painter().rect_stroke(
+                    at,
+                    CornerRadius::same(12),
+                    egui::Stroke::new(1.0, palette.outline),
+                    egui::StrokeKind::Outside,
+                );
+            });
+        let dragging = preview.response.dragged();
+        let _ = preview.response.on_hover_cursor(if dragging {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
     }
 }
 
