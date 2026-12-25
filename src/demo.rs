@@ -23280,12 +23280,38 @@ mod tests {
         assert_eq!(ctx.memory(|memory| memory.focused()), id);
     }
 
+    #[test]
+    fn tab_scrolls_settings_categories_into_view() {
+        let mut app = app();
+        apply_flags(&mut app, Some("settings"));
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let height = 420.0;
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, height, Vec::new());
+        }
+        let privacy = egui::Id::new(("settings-category", "Privacy"));
+        for _ in 0..30 {
+            frame_sized(&mut app, &ctx, height, tab());
+            if ctx.memory(|memory| memory.has_focus(privacy)) {
+                for _ in 0..3 {
+                    frame_sized(&mut app, &ctx, height, Vec::new());
+                }
+                let focused = ctx.read_response(privacy).unwrap();
+                assert_eq!(focused.interact_rect, focused.rect);
+                assert!(focused.rect.bottom() <= height);
+                return;
+            }
+        }
+        panic!("Tab did not reach Privacy below the fold");
+    }
+
     /// egui does not scroll to focus by itself; Tab must not lead the focus
     /// out of sight in a long page.
     #[test]
     fn tab_scrolls_the_focused_control_into_view() {
         let mut app = app();
-        apply_flags(&mut app, Some("settings"));
+        apply_flags(&mut app, Some("wallpaper"));
         let ctx = egui::Context::default();
         app.attach(&ctx);
         let height = 420.0;
@@ -23337,7 +23363,7 @@ mod tests {
     fn tab_scrolls_a_focused_collapsed_avatar_into_view() {
         for macos in [false, true] {
             let mut app = app();
-            apply_flags(&mut app, Some("settings,rail"));
+            apply_flags(&mut app, Some("wallpaper,rail"));
             let ctx = egui::Context::default();
             app.attach(&ctx);
             if macos {
@@ -23372,7 +23398,7 @@ mod tests {
                 else {
                     continue;
                 };
-                // Settings has its own scrolling; only the rail is under test.
+                // Wallpaper has its own scrolling; only the rail is under test.
                 if !ids
                     .iter()
                     .any(|id| avatar(&ctx, id).is_some_and(|rect| rect == focused.rect))

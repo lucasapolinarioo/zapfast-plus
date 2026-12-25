@@ -381,9 +381,12 @@ pub fn sidebar_show(app: &mut App, ui: &mut egui::Ui) {
                 let rect = slot.shrink2(vec2(14.0, 2.0));
                 let response = ui.interact(
                     rect,
-                    ui.make_persistent_id(("settings-category", source)),
+                    egui::Id::new(("settings-category", source)),
                     Sense::click(),
                 );
+                if response.gained_focus() {
+                    response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                }
                 let fill = if selected {
                     palette.surface_active
                 } else if response.hovered() {
