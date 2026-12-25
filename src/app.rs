@@ -865,6 +865,7 @@ pub struct App {
     /// What the Settings page is filtered by.
     pub settings_search: String,
     pub focus_settings_search: bool,
+    pub settings_section: String,
     pub quit_requested: bool,
     pub window_focused: bool,
     /// A notification went out this frame: highlight the taskbar entry of a
@@ -1845,6 +1846,7 @@ impl App {
             focus_search: false,
             settings_search: String::new(),
             focus_settings_search: false,
+            settings_section: "Appearance".into(),
             quit_requested: false,
             window_focused: false,
             wants_attention: false,
@@ -12107,6 +12109,7 @@ impl App {
                 self.focus_settings_search = true;
             }
             Action::SearchSettings(text) => self.settings_search = text,
+            Action::SelectSettingsSection(section) => self.settings_section = section,
             Action::FocusComposer => {
                 self.focus_search = false;
                 self.focus_composer = true;
