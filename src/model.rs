@@ -3125,6 +3125,8 @@ pub enum Action {
     OpenStatus(String),
     /// Opens settings, or closes them when they are already showing.
     ToggleSettings,
+    /// Selects a category in the Settings rail.
+    SelectSettingsSection(String),
     /// Steps back to the previously visited page, chat, or dialog, as a
     /// browser's back button does.
     NavigateBack,

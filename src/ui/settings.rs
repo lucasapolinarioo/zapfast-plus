@@ -278,11 +278,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         );
                     });
                     ui.add_space(14.0);
-                    search(app, ui);
-                    ui.add_space(6.0);
                     let filter = Filter::new(&app.settings_search);
                     let mut found = false;
                     for section in sections(app) {
+                        if !section_is_visible(
+                            &section.title.source,
+                            &app.settings_section,
+                            &app.settings_search,
+                        ) {
+                            continue;
+                        }
                         found |= section.show(ui, app, &filter);
                     }
                     if !found {
@@ -298,6 +303,150 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 },
             );
             ui.add_space(TOP_MARGIN);
+        });
+}
+
+const SETTINGS_CATEGORIES: [(&str, &str, Icon); 14] = [
+    ("Support the project", "Support ZapFast Plus", Icon::Heart),
+    ("Appearance", "Theme, font, language", Icon::Sun),
+    ("Chats", "Wallpaper and chat behavior", Icon::MessageCircle),
+    ("Calls", "Microphone and speakers", Icon::Phone),
+    ("Notifications", "Messages, groups, sounds", Icon::Bell),
+    (
+        "Privacy",
+        "Blocked contacts, privacy controls",
+        Icon::Shield,
+    ),
+    ("System", "Updates, proxy, startup", Icon::Monitor),
+    ("Account", "Security, account details", Icon::User),
+    ("Files", "Archive, downloads, storage", Icon::FileText),
+    (
+        "GB — Privacy & discretion",
+        "Ghost mode and privacy tools",
+        Icon::ShieldOff,
+    ),
+    (
+        "GB — Messaging & productivity",
+        "Messaging and productivity tools",
+        Icon::ListChecks,
+    ),
+    (
+        "GB — Media, audio & status",
+        "Media, audio, and status tools",
+        Icon::Video,
+    ),
+    (
+        "GB — Interface & organization",
+        "Interface and organization tools",
+        Icon::Settings,
+    ),
+    ("About", "Version and project details", Icon::Info),
+];
+
+fn section_is_visible(title: &str, selected: &str, search: &str) -> bool {
+    !search.trim().is_empty() || title == selected
+}
+
+/// The Settings categories shown in the chat-list column.
+pub fn sidebar_show(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    Frame::new()
+        .inner_margin(Margin {
+            left: 14,
+            right: 14,
+            top: 12,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            theme::text(
+                ui,
+                crate::i18n::gettext(locale, "Settings"),
+                theme::bold(20.0),
+                palette.text,
+            );
+            ui.add_space(10.0);
+            search(app, ui);
+        });
+    egui::ScrollArea::vertical()
+        .id_salt("settings-categories")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (source, description, icon) in SETTINGS_CATEGORIES {
+                let label = crate::i18n::gettext(locale, source);
+                let description = crate::i18n::gettext(locale, description);
+                let selected = app.settings_section == source;
+                let (slot, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::hover());
+                let rect = slot.shrink2(vec2(14.0, 2.0));
+                let response = ui.interact(
+                    rect,
+                    egui::Id::new(("settings-category", source)),
+                    Sense::click(),
+                );
+                if response.gained_focus() {
+                    response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                }
+                let fill = if selected {
+                    palette.surface_active
+                } else if response.hovered() {
+                    palette.surface_hover
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                let icon_color = if selected {
+                    palette.accent
+                } else {
+                    palette.secondary
+                };
+                theme::paint_icon(
+                    ui,
+                    icon,
+                    Rect::from_center_size(
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
+                        vec2(20.0, 20.0),
+                    ),
+                    18.0,
+                    icon_color,
+                );
+                let text_x = rect.left() + 42.0;
+                let text_width = (rect.right() - text_x - 8.0).max(0.0);
+                widgets::line(
+                    ui,
+                    label.as_ref(),
+                    theme::medium(13.5),
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.text
+                    },
+                    text_width,
+                    1,
+                )
+                .paint(ui, egui::pos2(text_x, rect.top() + 8.0), palette.text);
+                widgets::line(
+                    ui,
+                    description.as_ref(),
+                    theme::regular(11.5),
+                    palette.secondary,
+                    text_width,
+                    1,
+                )
+                .paint(
+                    ui,
+                    egui::pos2(text_x, rect.top() + 32.0),
+                    palette.secondary,
+                );
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
+                });
+                if response.clicked() {
+                    app.actions
+                        .push(Action::SelectSettingsSection(source.to_owned()));
+                }
+            }
         });
 }
 
@@ -2718,6 +2867,41 @@ mod tests {
         assert_eq!(rows.len(), 3);
         let rows = titles(window(Locale::Turkish), &Filter::new("bildirimler"));
         assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn settings_categories_keep_the_original_order() {
+        let titles: Vec<_> = SETTINGS_CATEGORIES
+            .iter()
+            .map(|(title, _, _)| *title)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Support the project",
+                "Appearance",
+                "Chats",
+                "Calls",
+                "Notifications",
+                "Privacy",
+                "System",
+                "Account",
+                "Files",
+                "GB — Privacy & discretion",
+                "GB — Messaging & productivity",
+                "GB — Media, audio & status",
+                "GB — Interface & organization",
+                "About",
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_shows_only_the_selected_section_until_searching() {
+        assert!(section_is_visible("Appearance", "Appearance", ""));
+        assert!(!section_is_visible("Calls", "Appearance", ""));
+        assert!(section_is_visible("Calls", "Appearance", "microphone"));
+        assert!(section_is_visible("Calls", "Appearance", "  files  "));
     }
 
     #[test]
