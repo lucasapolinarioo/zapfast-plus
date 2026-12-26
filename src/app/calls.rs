@@ -20,7 +20,7 @@ use super::{App, CALL_FAREWELL, notification_sound};
 use crate::backend::{Backend, Command};
 use crate::call_tones::Tone;
 use crate::calls::{CallPhase, CallUpdate};
-use crate::model::{AccountId, Action, CallDirection, Chat, ChatId};
+use crate::model::{AccountId, Action, CallDirection, Chat, ChatId, Dialog};
 use crate::settings::NotificationSound;
 
 /// One person on a group call, as the call screen draws them.
@@ -206,8 +206,14 @@ impl App {
             .map(|owner| &owner.backend)
     }
 
-    /// Whether the call on screen is being answered: Accept was clicked and
-    /// the call is not up yet.
+    /// The proxy in the ringing call's current confirmation.
+    pub(crate) fn call_proxy_confirmation(&self) -> Option<crate::proxy::CallProxyKey> {
+        let (generation, proxy) = self.call_proxy_asked?;
+        let call = self.call.as_ref()?;
+        (call.generation == generation && self.call_proxy_key() == Some(proxy)).then_some(proxy)
+    }
+
+    /// Whether an answer was sent and the call is not up yet.
     pub fn call_being_answered(&self) -> bool {
         self.call
             .as_ref()
@@ -244,7 +250,11 @@ impl App {
 
     /// Forgets a video call's pictures, so nothing frozen is drawn as live.
     fn drop_call_frames(&mut self) {
-        self.call_devices_open = false;
+        #[cfg(any(test, feature = "demo"))]
+        {
+            self.open_call_device_menu = None;
+        }
+        self.call_device_menu_open = false;
         self.call_local_frame = None;
         self.call_remote_frame = None;
         self.call_local_texture = None;
@@ -284,7 +294,7 @@ impl App {
     ///
     /// A finished call keeps its surface for a moment so the outcome can be
     /// read, then goes; the backend has already released the media.
-    pub(super) fn handle_call_update(&mut self, mut update: CallUpdate) {
+    pub(super) fn handle_call_update(&mut self, update: CallUpdate) {
         let account = self.account().id.clone();
         let other_account = self
             .call_account
@@ -342,13 +352,11 @@ impl App {
         let incoming = update.direction == CallDirection::Incoming;
         let was_live = self.call_live() && !other_account;
         if !finished && (!was_live || ringing) {
-            self.call_devices_open = false;
-        }
-        if update.phase == CallPhase::Placing {
-            update
-                .microphone
-                .clone_from(&self.settings.call_audio.microphone);
-            update.speaker.clone_from(&self.settings.call_audio.speaker);
+            #[cfg(any(test, feature = "demo"))]
+            {
+                self.open_call_device_menu = None;
+            }
+            self.call_device_menu_open = false;
         }
         // A peer who stopped sending video leaves no picture: the last frame
         // is not a live one, so the surface goes back to their photo.
@@ -410,10 +418,46 @@ impl App {
         self.sync_call_tone();
     }
 
-    /// Places a call from the chat header or the Calls page: the screen shows
-    /// it as placing in this same frame, with the peer's name and picture,
-    /// and the worker's updates move it on once its offer is out. A group's
-    /// chat starts a call in the group, drawn as a group call from the start.
+    /// The effective WhatsApp proxy, including the environment fallback.
+    fn call_proxy_key(&self) -> Option<crate::proxy::CallProxyKey> {
+        #[cfg(any(test, feature = "demo"))]
+        if let Some(proxy) = self.proxy_for_calls {
+            return proxy;
+        }
+        if cfg!(test) {
+            return None;
+        }
+        crate::proxy::for_whatsapp().map(|proxy| proxy.call_key())
+    }
+
+    /// A proxy that calls would bypass and the reader has not yet accepted.
+    pub(crate) fn call_proxy_to_confirm(&self) -> Option<crate::proxy::CallProxyKey> {
+        self.call_proxy_key()
+            .filter(|proxy| self.settings.remembered_call_proxy.as_ref() != Some(proxy))
+    }
+
+    fn remember_call_proxy(&mut self, proxy: crate::proxy::CallProxyKey) {
+        self.settings.remembered_call_proxy = Some(proxy);
+        self.mark_settings_dirty();
+    }
+
+    pub(super) fn clear_stale_call_proxy(&mut self) {
+        let current = self.call_proxy_key();
+        if self.settings.remembered_call_proxy.is_some()
+            && self.settings.remembered_call_proxy != current
+        {
+            self.settings.remembered_call_proxy = None;
+            self.mark_settings_dirty();
+        }
+        if self
+            .call_proxy_asked
+            .is_some_and(|(_, asked)| Some(asked) != current)
+        {
+            self.call_proxy_asked = None;
+        }
+    }
+
+    /// Places a call from the chat after any required proxy confirmation.
     fn place_call(&mut self, chat: ChatId, video: bool) {
         if self.blocklist.contains(&chat) {
             self.toast_error(crate::i18n::gettext(
@@ -422,6 +466,14 @@ impl App {
             ));
             return;
         }
+        if let Some(proxy) = self.call_proxy_to_confirm() {
+            self.dialog = Some(Dialog::ConfirmCallWithoutProxy { chat, video, proxy });
+            return;
+        }
+        self.start_call(chat, video);
+    }
+
+    fn start_call(&mut self, chat: ChatId, video: bool) {
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
         let group = crate::model::ChatKind::from_id(&chat) == crate::model::ChatKind::Group;
@@ -442,13 +494,21 @@ impl App {
 
     /// Joins a call link from a message: drawn as connecting in this same
     /// frame, as a placed call is, while the worker asks to be let in.
-    pub(super) fn join_call_link(&mut self, token: String, video: bool) {
+    pub(super) fn join_call_link(
+        &mut self,
+        token: String,
+        video: bool,
+        proxy: Option<crate::proxy::CallProxyKey>,
+    ) {
         if self.call_live() {
             self.toast_error(crate::i18n::gettext(
                 self.locale,
                 "Hang up the current call first",
             ));
             return;
+        }
+        if let Some(proxy) = proxy {
+            self.remember_call_proxy(proxy);
         }
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -579,8 +639,8 @@ impl App {
         }
         let waker = self.waker.clone();
         self.call_notified = Some(call.generation);
-        self.wants_attention = true;
         self.notifications.show(
+            self.locale,
             title,
             body,
             picture,
@@ -645,6 +705,7 @@ impl App {
         let sound = notification_sound(&self.settings, effective_chat_sound, group, false);
         let waker = self.waker.clone();
         self.notifications.show(
+            self.locale,
             title,
             body,
             picture,
@@ -755,16 +816,63 @@ impl App {
             }
             Action::StartCall(chat) => self.place_call(chat, false),
             Action::StartVideoCall(chat) => self.place_call(chat, true),
+            Action::CallWithoutProxy { chat, video, proxy } => {
+                let asked = Dialog::ConfirmCallWithoutProxy {
+                    chat: chat.clone(),
+                    video,
+                    proxy,
+                };
+                if self.dialog.as_ref() != Some(&asked) {
+                    return None;
+                }
+                self.dialog = None;
+                if self.call_live() {
+                    self.toast_error(crate::i18n::gettext(
+                        self.locale,
+                        "Hang up the current call first",
+                    ));
+                } else if self.blocklist.contains(&chat) {
+                    // Blocked while the question was open: the same answer
+                    // as before it was asked.
+                    self.toast_error(crate::i18n::gettext(
+                        self.locale,
+                        "Unblock this contact to call them.",
+                    ));
+                } else if self.call_proxy_to_confirm() == Some(proxy) {
+                    self.remember_call_proxy(proxy);
+                    self.start_call(chat, video);
+                } else {
+                    self.place_call(chat, video);
+                }
+            }
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
             Action::SetCallCameraDevice(device) => {
                 self.send_call_command(Command::SetCallCameraDevice(device));
             }
-            Action::AnswerCall => {
+            action @ (Action::AnswerCall | Action::AnswerCallWithoutProxy(..)) => {
                 if let Some(call) = &self.call
+                    && call.phase == CallPhase::Incoming
                     && self.call_answering != Some(call.generation)
                 {
-                    self.call_answering = Some(call.generation);
-                    self.send_call_command(Command::AnswerCall);
+                    let generation = call.generation;
+                    let can_answer =
+                        if let Action::AnswerCallWithoutProxy(confirmed, proxy) = action {
+                            let allowed = confirmed == generation
+                                && self.call_proxy_confirmation() == Some(proxy);
+                            if allowed {
+                                self.remember_call_proxy(proxy);
+                            }
+                            allowed
+                        } else if let Some(proxy) = self.call_proxy_to_confirm() {
+                            self.call_proxy_asked = Some((generation, proxy));
+                            false
+                        } else {
+                            true
+                        };
+                    if can_answer {
+                        self.call_answering = Some(generation);
+                        self.send_call_command(Command::AnswerCall);
+                    }
                 }
             }
             Action::DeclineCall => {
@@ -776,19 +884,35 @@ impl App {
                 self.dismiss_call();
             }
             Action::SetCallMuted(muted) => self.send_call_command(Command::SetCallMuted(muted)),
+            Action::SetCallSpeakerMuted(muted) => {
+                self.send_call_command(Command::SetCallSpeakerMuted(muted));
+            }
             Action::SetCallMicrophone(device) => {
                 self.send_call_command(Command::SetCallMicrophone(device));
             }
             Action::SetCallSpeaker(device) => {
                 self.send_call_command(Command::SetCallSpeaker(device));
             }
-            Action::LeaveCallSurface => self.call_surface_hidden = true,
+            Action::LeaveCallSurface => {
+                self.call_surface_hidden = true;
+                self.call_surface_raise = false;
+                self.call_device_menu_open = false;
+                ctx.request_repaint();
+            }
             // Returning to a locked chat's call cannot lift the lock on its
             // own: it asks for the code instead.
             Action::ReturnToCall if self.call.is_some() => {
                 if !self.call_is_private() {
                     self.call_popped_out = false;
+                    self.call_surface_raise = self.call_surface_hidden;
                     self.call_surface_hidden = false;
+                    self.composer_tools_open = false;
+                    self.open_message_menu = None;
+                    self.picker = None;
+                    self.reaction_target = None;
+                    self.reaction_anchor = None;
+                    self.call_device_menu_open = false;
+                    ctx.request_repaint();
                 } else if self.call_account.as_ref() == Some(&self.account().id) {
                     self.apply(Action::OpenLockedFolder, ctx);
                 }
@@ -918,6 +1042,7 @@ mod tests {
             started: (phase == CallPhase::Active).then(Instant::now),
             muted: false,
             camera_on: false,
+            speaker_muted: false,
             remote_video: false,
             video_requested: false,
             outcome: None,
@@ -1178,16 +1303,144 @@ mod tests {
         );
     }
 
+    /// Placing calls and joining call links share the remembered proxy.
+    #[test]
+    fn with_a_proxy_a_call_asks_before_it_starts() {
+        let _on = crate::calls::override_group_calls(true);
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let proxy = [1; 32];
+        app.proxy_for_calls = Some(Some(proxy));
+        let ctx = egui::Context::default();
+
+        app.apply(Action::StartVideoCall(ADA.into()), &ctx);
+        assert!(self::sent(&mut commands).is_empty());
+        assert!(app.call.is_none());
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::ConfirmCallWithoutProxy {
+                chat: ADA.into(),
+                video: true,
+                proxy,
+            })
+        );
+        // A contact blocked while the question was open is not called.
+        app.blocklist.ids = Some([ADA.to_owned()].into());
+        app.apply(
+            Action::CallWithoutProxy {
+                chat: ADA.into(),
+                video: true,
+                proxy,
+            },
+            &ctx,
+        );
+        assert!(self::sent(&mut commands).is_empty());
+        assert!(app.call.is_none());
+        assert_eq!(app.settings.remembered_call_proxy, None);
+        app.blocklist.ids = None;
+
+        app.apply(
+            Action::OpenUrl("https://call.whatsapp.com/voice/AbCdEf1234567890".to_owned()),
+            &ctx,
+        );
+        assert!(self::sent(&mut commands).is_empty());
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::ConfirmJoinCallLink {
+                token: "AbCdEf1234567890".to_owned(),
+                video: false,
+                proxy: Some(proxy),
+            })
+        );
+        app.apply(
+            Action::JoinCallLink {
+                token: "AbCdEf1234567890".to_owned(),
+                video: false,
+                proxy: Some(proxy),
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none(), "one question, not two");
+        assert!(matches!(
+            self::sent(&mut commands).as_slice(),
+            [Command::JoinCallLink { video: false, .. }]
+        ));
+        assert_eq!(app.settings.remembered_call_proxy, Some(proxy));
+        app.apply(Action::HangupCall, &ctx);
+        let _ = self::sent(&mut commands);
+        app.apply(Action::StartVideoCall(ADA.into()), &ctx);
+        assert!(app.dialog.is_none());
+        assert!(matches!(
+            self::sent(&mut commands).as_slice(),
+            [Command::StartCall { chat, video: true, .. }] if chat == ADA
+        ));
+    }
+
+    #[test]
+    fn placing_a_call_rechecks_the_proxy_when_the_warning_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        let old_proxy = [1; 32];
+        let new_proxy = [2; 32];
+        app.proxy_for_calls = Some(Some(old_proxy));
+        app.apply(Action::StartCall(ADA.into()), &ctx);
+        app.proxy_for_calls = Some(Some(new_proxy));
+        let confirm = |proxy| Action::CallWithoutProxy {
+            chat: ADA.into(),
+            video: false,
+            proxy,
+        };
+        app.apply(confirm(old_proxy), &ctx);
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(app.settings.remembered_call_proxy, None);
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::ConfirmCallWithoutProxy {
+                chat: ADA.into(),
+                video: false,
+                proxy: new_proxy,
+            })
+        );
+        app.apply(confirm(new_proxy), &ctx);
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [Command::StartCall { chat, video: false, .. }] if chat == ADA
+        ));
+        assert_eq!(app.settings.remembered_call_proxy, Some(new_proxy));
+    }
+
     #[test]
     fn a_call_link_is_joined_here() {
         let _on = crate::calls::override_group_calls(true);
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
         let ctx = egui::Context::default();
+        // Clicking the link only asks: the microphone stays off until the
+        // reader says to join.
         app.apply(
             Action::OpenUrl("https://call.whatsapp.com/video/AbCdEf1234567890".to_owned()),
             &ctx,
         );
+        assert!(self::sent(&mut commands).is_empty());
+        assert!(app.call.is_none());
+        assert_eq!(
+            app.dialog,
+            Some(crate::model::Dialog::ConfirmJoinCallLink {
+                token: "AbCdEf1234567890".to_owned(),
+                video: true,
+                proxy: None,
+            })
+        );
+        app.apply(
+            Action::JoinCallLink {
+                token: "AbCdEf1234567890".to_owned(),
+                video: true,
+                proxy: None,
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
         let sent = sent(&mut commands);
         assert!(
             matches!(
@@ -1201,11 +1454,33 @@ mod tests {
         assert_eq!(app.call_name(), "Call link");
         assert!(app.call_avatar().is_none());
         // A second link while that call is up is not joined.
+        let second_token = "ZyXwVu0987654321";
         app.apply(
-            Action::OpenUrl("https://call.whatsapp.com/voice/AbCdEf1234567890".to_owned()),
+            Action::OpenUrl(format!("https://call.whatsapp.com/voice/{second_token}")),
+            &ctx,
+        );
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::ConfirmJoinCallLink {
+                token: second_token.to_owned(),
+                video: false,
+                proxy: None,
+            })
+        );
+        app.apply(
+            Action::JoinCallLink {
+                token: second_token.to_owned(),
+                video: false,
+                proxy: None,
+            },
             &ctx,
         );
         assert!(self::sent(&mut commands).is_empty());
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.call.as_ref().map(|current| current.generation),
+            Some(call.generation)
+        );
     }
 
     #[test]
@@ -1221,6 +1496,73 @@ mod tests {
         chat.archived = false;
         chat.locked = true;
         assert!(!call_notification_eligible(&chat, now));
+    }
+
+    /// A ringing call with a proxy needs an explicit answer for its own generation.
+    #[test]
+    fn with_a_proxy_accept_asks_before_it_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let proxy = [1; 32];
+        let other_proxy = [2; 32];
+        app.proxy_for_calls = Some(Some(proxy));
+        let ctx = egui::Context::default();
+        app.handle_call_update(update(1, CallPhase::Incoming));
+        let _ = sent(&mut commands);
+        app.apply(Action::AnswerCall, &ctx);
+        app.apply(Action::AnswerCall, &ctx);
+        assert_eq!(app.call_proxy_confirmation(), Some(proxy));
+        assert!(!app.call_being_answered());
+        assert!(
+            !sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::AnswerCall))
+        );
+        app.apply(Action::AnswerCallWithoutProxy(1, proxy), &ctx);
+        assert!(app.call_being_answered());
+        assert!(
+            sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::AnswerCall))
+        );
+        app.save_settings();
+        assert!(app.files.flush(Duration::from_secs(10)));
+        let saved = crate::settings::Settings::load(&app.dirs.settings_file());
+        assert_eq!(saved.remembered_call_proxy, Some(proxy));
+
+        // The next call on the same proxy answers in one step.
+        app.handle_call_update(update(1, CallPhase::Ended));
+        app.dismiss_call();
+        app.handle_call_update(update(2, CallPhase::Incoming));
+        app.apply(Action::AnswerCall, &ctx);
+        assert!(app.call_being_answered());
+        assert!(
+            sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::AnswerCall))
+        );
+
+        app.handle_call_update(update(2, CallPhase::Ended));
+        app.dismiss_call();
+        app.proxy_for_calls = Some(Some(other_proxy));
+        app.clear_stale_call_proxy();
+        assert_eq!(app.settings.remembered_call_proxy, None);
+        app.handle_call_update(update(3, CallPhase::Incoming));
+        app.apply(Action::AnswerCallWithoutProxy(3, other_proxy), &ctx);
+        assert!(!app.call_being_answered());
+        app.apply(Action::AnswerCall, &ctx);
+        assert_eq!(app.call_proxy_confirmation(), Some(other_proxy));
+        app.apply(Action::AnswerCallWithoutProxy(1, other_proxy), &ctx);
+        app.apply(Action::AnswerCallWithoutProxy(3, proxy), &ctx);
+        assert!(!app.call_being_answered());
+        assert!(
+            !sent(&mut commands)
+                .iter()
+                .any(|command| matches!(command, Command::AnswerCall))
+        );
+        app.apply(Action::AnswerCallWithoutProxy(3, other_proxy), &ctx);
+        assert!(app.call_being_answered());
+        assert_eq!(app.settings.remembered_call_proxy, Some(other_proxy));
     }
 
     /// Answering takes seconds while the call keeps ringing on screen: Accept is disabled and a
@@ -1272,10 +1614,18 @@ mod tests {
         );
         app.apply(Action::AnswerCall, &ctx);
         app.apply(Action::SetCallMuted(true), &ctx);
+        app.apply(Action::SetCallSpeakerMuted(true), &ctx);
         let calls = |commands: Vec<Command>| -> Vec<Command> {
             commands
                 .into_iter()
-                .filter(|command| matches!(command, Command::AnswerCall | Command::SetCallMuted(_)))
+                .filter(|command| {
+                    matches!(
+                        command,
+                        Command::AnswerCall
+                            | Command::SetCallMuted(_)
+                            | Command::SetCallSpeakerMuted(_)
+                    )
+                })
                 .collect()
         };
         assert!(
@@ -1284,7 +1634,11 @@ mod tests {
         );
         assert!(matches!(
             calls(sent(&mut second)).as_slice(),
-            [Command::AnswerCall, Command::SetCallMuted(true)]
+            [
+                Command::AnswerCall,
+                Command::SetCallMuted(true),
+                Command::SetCallSpeakerMuted(true)
+            ]
         ));
     }
 
@@ -1400,15 +1754,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, mut commands) = app(directory.path());
         let ctx = egui::Context::default();
-        app.settings.call_audio.microphone = Some("headset".into());
         let (generation, _) = press_call(&mut app, &mut commands, true);
         // In the same apply, before the worker has said anything.
         let call = app.call.clone().expect("the call is on screen at once");
         assert_eq!(call.phase, CallPhase::Placing);
         assert_eq!(call.generation, generation);
-        assert_eq!(call.microphone.as_deref(), Some("headset"));
-        assert!(!app.call_devices_open);
-        app.call_devices_open = true;
+        assert!(!app.call_device_menu_open);
+        app.call_device_menu_open = true;
         assert!(call.video);
         assert!(app.call_surface_open());
         assert!(app.call_live_here(ADA), "the header offers to hang up");
@@ -1425,7 +1777,7 @@ mod tests {
         // The protocol moves it on: offer out, the peer's phone rings, answered.
         app.handle_call_update(outgoing(generation, CallPhase::Dialing));
         assert!(
-            app.call_devices_open,
+            app.call_device_menu_open,
             "a phase update keeps the device menu open"
         );
         assert_eq!(app.call.as_ref().unwrap().phase, CallPhase::Dialing);
@@ -1636,13 +1988,11 @@ mod tests {
         let (mut app, _) = app(directory.path());
         let ctx = egui::Context::default();
 
-        // An incoming ringing call cannot be popped out before answering.
         app.handle_call_update(update(1, CallPhase::Incoming));
         app.apply(Action::PopOutCallWindow, &ctx);
         assert!(!app.call_popped_out);
         assert!(!app.call_popout_open());
 
-        // An active video call can pop out, exiting main-window full screen.
         let mut active = update(1, CallPhase::Active);
         active.video = true;
         app.handle_call_update(active);
@@ -1658,27 +2008,23 @@ mod tests {
         );
         assert!(!app.call_fullscreen, "main window leaves full screen");
 
-        // Always-on-top toggles cleanly.
         assert!(!app.call_popout_always_on_top);
         app.apply(Action::ToggleCallPopoutAlwaysOnTop, &ctx);
         assert!(app.call_popout_always_on_top);
         app.apply(Action::ToggleCallPopoutAlwaysOnTop, &ctx);
         assert!(!app.call_popout_always_on_top);
 
-        // Docking returns the call to the main window.
         app.apply(Action::DockCallWindow, &ctx);
         assert!(!app.call_popped_out);
         assert!(!app.call_popout_open());
         assert!(!app.call_surface_hidden);
 
-        // Returning from the bottom strip also docks back if popped out.
         app.apply(Action::PopOutCallWindow, &ctx);
         assert!(app.call_popout_open());
         app.apply(Action::ReturnToCall, &ctx);
         assert!(!app.call_popped_out);
         assert!(!app.call_surface_hidden);
 
-        // Hanging up closes the pop-out window.
         app.apply(Action::PopOutCallWindow, &ctx);
         assert!(app.call_popout_open());
         app.apply(Action::HangupCall, &ctx);
@@ -1705,5 +2051,55 @@ mod tests {
         assert!(!app.call_popped_out);
         assert!(!app.call_popout_open());
         assert!(app.call_surface_hidden);
+    }
+
+    #[test]
+    fn return_to_call_preserves_identity_duration_and_media_state_across_switches() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        let started = Instant::now() - Duration::from_secs(42);
+        let mut active = update(7, CallPhase::Active);
+        active.video = true;
+        active.camera_on = true;
+        active.muted = true;
+        active.speaker_muted = true;
+        active.started = Some(started);
+        app.handle_call_update(active.clone());
+        assert!(!app.call_surface_hidden);
+
+        for cycle in 0..3 {
+            app.apply(Action::LeaveCallSurface, &ctx);
+            assert!(app.call_surface_hidden, "cycle {cycle}");
+            assert!(!app.call_surface_raise, "cycle {cycle}");
+            assert!(!app.call_surface_open());
+            app.composer_tools_open = true;
+
+            app.apply(Action::ReturnToCall, &ctx);
+            assert!(!app.call_surface_hidden, "cycle {cycle}");
+            assert!(app.call_surface_raise, "cycle {cycle}");
+            assert!(app.call_surface_open());
+            assert!(!app.composer_tools_open);
+            let current = app.call.as_ref().unwrap();
+            assert_eq!(current.generation, 7);
+            assert_eq!(current.started, Some(started));
+            assert!(current.video && current.camera_on && current.muted && current.speaker_muted);
+        }
+
+        app.apply(Action::LeaveCallSurface, &ctx);
+        let mut voice = active.clone();
+        voice.video = false;
+        voice.camera_on = false;
+        app.handle_call_update(voice);
+        app.apply(Action::ReturnToCall, &ctx);
+        assert!(!app.call_surface_hidden);
+        assert!(!app.call.as_ref().unwrap().video);
+        assert_eq!(app.call.as_ref().unwrap().generation, 7);
+        assert!(sent(&mut commands).is_empty());
+
+        app.apply(Action::LeaveCallSurface, &ctx);
+        app.handle_call_update(ended(7, CallOutcome::Answered));
+        assert!(!app.call_live());
+        assert!(!app.call_surface_hidden);
     }
 }

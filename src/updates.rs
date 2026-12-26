@@ -2,11 +2,9 @@
 //! Linux distro fallback installers so every installation type can update with
 //! one click while keeping the user's login, chats, stickers, and settings.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 pub use fastframe_update::{
@@ -14,7 +12,10 @@ pub use fastframe_update::{
     Updater,
 };
 use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
+
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 
 /// ZapFast Plus fork releases; pointed at the personal fork so official
 /// upstream releases never overwrite fork builds.
@@ -77,6 +78,7 @@ pub struct DistroPrepared {
 
 /// Builds a proxy-aware blocking HTTP client for GitHub release API and asset downloads.
 fn http_client() -> Result<reqwest::blocking::Client> {
+    crate::proxy::https_ready();
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("ZapFastPlus/{}", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = crate::proxy::reqwest_proxy() {
@@ -86,7 +88,8 @@ fn http_client() -> Result<reqwest::blocking::Client> {
 }
 
 /// An updater on the proxy-aware reqwest client.
-pub fn updater() -> Result<Updater> {
+pub fn updater() -> anyhow::Result<Updater> {
+    crate::proxy::https_ready();
     let mut builder = reqwest::blocking::Client::builder();
     if let Some(proxy) = crate::proxy::reqwest_proxy() {
         builder = builder.proxy(proxy);
@@ -250,7 +253,7 @@ pub fn platform_label(
                     .replace("{arch}", arch)
             }
         }
-        None => {
+        Some(_) | None => {
             if cfg!(windows) {
                 format!("Windows ({arch})")
             } else if cfg!(target_os = "macos") {
@@ -431,6 +434,119 @@ pub fn parse_checksums(text: &str) -> std::collections::HashMap<String, String> 
     map
 }
 
+fn decode_publisher_key(hex: &str) -> Result<[u8; 32]> {
+    let hex = hex.trim();
+    ensure!(
+        hex.len() == 64 && hex.is_ascii(),
+        "Invalid embedded update public key"
+    );
+    let mut key = [0u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+            .context("Invalid embedded update public key")?;
+    }
+    Ok(key)
+}
+
+fn trusted_publisher_keys(config: &UpdateConfig) -> Result<Vec<[u8; 32]>> {
+    config
+        .publisher_key
+        .into_iter()
+        .chain(config.additional_publisher_keys.iter().copied())
+        .map(decode_publisher_key)
+        .collect()
+}
+
+fn verify_manifest_signature(manifest: &[u8], signature: &[u8], keys: &[[u8; 32]]) -> Result<()> {
+    ensure!(
+        !keys.is_empty() && signature.len() == 64,
+        "Invalid update publisher signature"
+    );
+    for key in keys {
+        if UnparsedPublicKey::new(&ED25519, key)
+            .verify(manifest, signature)
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(
+        "The update publisher signature could not be verified"
+    ))
+}
+
+fn verify_manifest_and_expected_sha(
+    manifest: &[u8],
+    signature: Option<&[u8]>,
+    keys: &[[u8; 32]],
+    asset_name: &str,
+) -> Result<String> {
+    if !keys.is_empty() {
+        let signature = signature.ok_or_else(|| anyhow!("Release is missing checksums.txt.sig"))?;
+        verify_manifest_signature(manifest, signature, keys)?;
+    }
+    let text = std::str::from_utf8(manifest).context("Invalid checksums.txt encoding")?;
+    parse_checksums(text)
+        .remove(asset_name)
+        .ok_or_else(|| anyhow!("No SHA-256 checksum entry found for {asset_name} in checksums.txt"))
+}
+
+fn create_staging_dir_in(parent: &Path) -> Result<tempfile::TempDir> {
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Staging parent directory must not be a symlink"
+            );
+            ensure!(
+                meta.file_type().is_dir(),
+                "Staging parent path is not a directory"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut dir_builder = fs::DirBuilder::new();
+            dir_builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            dir_builder
+                .create(parent)
+                .context("Could not create update staging parent directory")?;
+        }
+        Err(err) => {
+            return Err(err).context("Could not inspect update staging parent directory");
+        }
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("zapfast-plus-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .context("Could not create private staging directory")
+}
+
+fn create_staging_dir() -> Result<tempfile::TempDir> {
+    let cache_updates = crate::paths::AppDirs::discover().cache.join("updates");
+    if let Ok(dir) = create_staging_dir_in(&cache_updates) {
+        return Ok(dir);
+    }
+    create_staging_dir_in(&std::env::temp_dir())
+}
+
+fn create_staged_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .context("Could not write downloaded file")
+}
+
 /// Downloads and verifies a distro-specific package from the GitHub release.
 pub fn download_distro_update(
     release: &Release,
@@ -439,6 +555,11 @@ pub fn download_distro_update(
 ) -> Result<DistroPrepared> {
     let client = http_client()?;
     let version = release.version.trim_start_matches('v').to_owned();
+    ensure!(
+        !version.is_empty() && !version.contains(['/', '\\', '?']) && !version.contains(".."),
+        "Invalid release version"
+    );
+    let keys = trusted_publisher_keys(&CONFIG)?;
     let api_url = format!(
         "https://api.github.com/repos/{}/releases/tags/v{version}",
         CONFIG.repository
@@ -465,28 +586,66 @@ pub fn download_distro_update(
                 candidates.join(", ")
             )
         })?;
+    ensure!(
+        !asset.name.contains(['/', '\\']) && !asset.name.contains(".."),
+        "Invalid update asset filename"
+    );
 
-    // Fetch checksums.txt if present so we verify integrity strictly.
-    let expected_sha =
-        if let Some(sums_asset) = gh_release.assets.iter().find(|a| a.name == "checksums.txt") {
-            let text = client
-                .get(&sums_asset.browser_download_url)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.text())
-                .ok();
-            text.and_then(|t| parse_checksums(&t).remove(&asset.name))
-        } else {
-            None
-        };
+    let sums_asset = gh_release
+        .assets
+        .iter()
+        .find(|a| a.name == "checksums.txt")
+        .ok_or_else(|| anyhow!("Release v{version} is missing checksums.txt"))?;
+    ensure!(
+        sums_asset.size <= MANIFEST_LIMIT,
+        "Invalid checksums.txt size"
+    );
+    let mut manifest_bytes = Vec::new();
+    client
+        .get(&sums_asset.browser_download_url)
+        .send()
+        .context("Failed to download checksums.txt")?
+        .error_for_status()
+        .context("HTTP error downloading checksums.txt")?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut manifest_bytes)
+        .context("Failed to read checksums.txt")?;
+    ensure!(
+        manifest_bytes.len() as u64 <= MANIFEST_LIMIT,
+        "checksums.txt exceeds maximum allowed size"
+    );
 
-    let staging_dir = std::env::temp_dir().join(format!(
-        "zapfast-plus-update-{version}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir).context("Could not create temporary folder")?;
-    let staged_file = staging_dir.join(&asset.name);
+    let sig_bytes = if !keys.is_empty() {
+        let sig_asset = gh_release
+            .assets
+            .iter()
+            .find(|a| a.name == "checksums.txt.sig")
+            .ok_or_else(|| anyhow!("Release v{version} is missing checksums.txt.sig"))?;
+        ensure!(sig_asset.size == 64, "Invalid checksums.txt.sig size");
+        let mut bytes = Vec::new();
+        client
+            .get(&sig_asset.browser_download_url)
+            .send()
+            .context("Failed to download checksums.txt.sig")?
+            .error_for_status()
+            .context("HTTP error downloading checksums.txt.sig")?
+            .take(65)
+            .read_to_end(&mut bytes)
+            .context("Failed to read checksums.txt.sig")?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let expected_sha = verify_manifest_and_expected_sha(
+        &manifest_bytes,
+        sig_bytes.as_deref(),
+        &keys,
+        &asset.name,
+    )?;
+
+    let staging_temp = create_staging_dir()?;
+    let staged_file = staging_temp.path().join(&asset.name);
 
     let mut resp = client
         .get(&asset.browser_download_url)
@@ -495,7 +654,7 @@ pub fn download_distro_update(
         .error_for_status()
         .context("HTTP error downloading update")?;
     let total = resp.content_length().unwrap_or(asset.size);
-    let mut out = File::create(&staged_file).context("Could not write downloaded file")?;
+    let mut out = create_staged_file(&staged_file)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut received = 0u64;
@@ -513,20 +672,17 @@ pub fn download_distro_update(
     out.flush()?;
     drop(out);
 
-    if let Some(expected) = expected_sha {
-        let actual: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        ensure!(
-            actual == expected,
-            "SHA-256 verification failed for downloaded file ({}).",
-            asset.name
-        );
-    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    ensure!(
+        actual == expected_sha,
+        "SHA-256 verification failed for downloaded file ({}).",
+        asset.name
+    );
 
-    // If the release lacked a .deb/.rpm and we fell back to an AppImage, adjust strategy.
     let strategy = if asset.name.ends_with(".AppImage") {
         match &plan.strategy {
             DistroStrategy::LinuxAppImageFallback { dest_dir, arch } => {
@@ -554,6 +710,7 @@ pub fn download_distro_update(
         plan.strategy.clone()
     };
 
+    let staging_dir = staging_temp.keep();
     Ok(DistroPrepared {
         version,
         strategy,
@@ -566,6 +723,16 @@ pub fn download_distro_update(
 /// verified update without touching user data/login, and restarts ZapFast Plus.
 #[cfg(target_os = "linux")]
 pub fn apply_distro_update(prepared: DistroPrepared, arguments: Vec<String>) -> Result<()> {
+    let staging = prepared.staging_dir.clone();
+    let result = apply_distro_update_inner(prepared, arguments);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn apply_distro_update_inner(prepared: DistroPrepared, arguments: Vec<String>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let pid = std::process::id();
     let staged = prepared.staged_file.clone();
@@ -744,6 +911,12 @@ mod tests {
     }
 
     #[test]
+    fn http_client_installs_crypto_provider_and_builds() {
+        assert!(http_client().is_ok());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[test]
     fn parses_gnu_checksums_and_picks_distro_assets() {
         let hash = "0123456789abcdef".repeat(4);
         let text =
@@ -774,5 +947,158 @@ mod tests {
         assert!(!is_newer_version("0.23.1", "v0.23.1"));
         assert!(!is_newer_version("0.23.2", "v0.23.1"));
         assert!(!is_newer_version("0.23.1", "v0.23.1-rc1"));
+    }
+
+    #[test]
+    fn distro_manifest_verification_requires_valid_signature_and_matching_checksum() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let embedded_keys = trusted_publisher_keys(&CONFIG).unwrap();
+        assert_eq!(embedded_keys.len(), 1);
+
+        let keypair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+        let other_keypair = Ed25519KeyPair::from_seed_unchecked(&[43; 32]).unwrap();
+        let public: [u8; 32] = keypair.public_key().as_ref().try_into().unwrap();
+        let other_public: [u8; 32] = other_keypair.public_key().as_ref().try_into().unwrap();
+
+        let hash = "0123456789abcdef".repeat(4);
+        let manifest = format!("{hash}  zapfast_0.27.4_amd64.deb\n");
+        let sig = keypair.sign(manifest.as_bytes());
+
+        let expected = verify_manifest_and_expected_sha(
+            manifest.as_bytes(),
+            Some(sig.as_ref()),
+            &[public],
+            "zapfast_0.27.4_amd64.deb",
+        )
+        .unwrap();
+        assert_eq!(expected, hash);
+
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                Some(sig.as_ref()),
+                &[other_public, public],
+                "zapfast_0.27.4_amd64.deb",
+            )
+            .is_ok()
+        );
+
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                Some(sig.as_ref()),
+                &[public],
+                "zapfast_0.27.4_arm64.deb",
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                None,
+                &[],
+                "zapfast_0.27.4_arm64.deb",
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                None,
+                &[public],
+                "zapfast_0.27.4_amd64.deb",
+            )
+            .is_err()
+        );
+
+        let mut bad_sig = sig.as_ref().to_vec();
+        bad_sig[0] ^= 1;
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                Some(&bad_sig),
+                &[public],
+                "zapfast_0.27.4_amd64.deb",
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_manifest_and_expected_sha(
+                manifest.as_bytes(),
+                Some(sig.as_ref()),
+                &[other_public],
+                "zapfast_0.27.4_amd64.deb",
+            )
+            .is_err()
+        );
+
+        let tampered = format!("{hash}  zapfast_0.27.4_amd64.deb\n{hash}  extra.deb\n");
+        assert!(
+            verify_manifest_and_expected_sha(
+                tampered.as_bytes(),
+                Some(sig.as_ref()),
+                &[public],
+                "zapfast_0.27.4_amd64.deb",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn staging_dir_creates_unique_private_directory_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let predictable = root
+            .path()
+            .join(format!("zapfast-plus-update-0.27.4-{}", std::process::id()));
+        fs::create_dir_all(&predictable).unwrap();
+        let sentinel = predictable.join("sentinel.txt");
+        fs::write(&sentinel, b"untouched").unwrap();
+
+        let first = create_staging_dir_in(root.path()).unwrap();
+        let second = create_staging_dir_in(root.path()).unwrap();
+
+        assert_ne!(first.path(), second.path());
+        assert_ne!(first.path(), predictable.as_path());
+        assert_ne!(second.path(), predictable.as_path());
+        assert_eq!(first.path().parent(), Some(root.path()));
+        assert!(
+            first
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("zapfast-plus-update-"))
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+
+        let collision = first.path().join("zapfast_0.27.4_amd64.deb");
+        fs::write(&collision, b"existing").unwrap();
+        assert!(create_staged_file(&collision).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let mode = fs::symlink_metadata(first.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+
+            let target = root.path().join("real-target");
+            fs::create_dir(&target).unwrap();
+            let link_parent = root.path().join("symlink-parent");
+            symlink(&target, &link_parent).unwrap();
+            assert!(create_staging_dir_in(&link_parent).is_err());
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+            let link_file = first.path().join("linked.deb");
+            symlink(root.path().join("elsewhere"), &link_file).unwrap();
+            assert!(create_staged_file(&link_file).is_err());
+        }
     }
 }

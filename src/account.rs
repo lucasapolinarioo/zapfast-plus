@@ -7,16 +7,21 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::{AttachmentDraft, ComposerMention, Conversation};
 use crate::backend::{Backend, LinkStatus, Waker};
 use crate::model::{
     AccountId, Chat, ChatActivity, ChatFilter, ChatId, Contact, Label, Message, PollDraft,
-    StickerPack,
+    StatusUpdate, StickerPack,
 };
 use crate::paths::{AccountDirs, AppDirs};
 use crate::settings::AccountSettings;
+
+/// How old a remembered chat picture may be before opening the chat asks
+/// WhatsApp for it again. A picture changed on the phone then shows without
+/// waiting out the worker's day-long cache.
+pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
 /// One WhatsApp account's runtime state.
 pub struct Account {
@@ -34,6 +39,9 @@ pub struct Account {
     pub me_about: Option<String>,
     /// The phone's "Disable link previews", for this account.
     pub link_previews_disabled: bool,
+    /// The warning on screen that this account's phone does not answer. Every
+    /// account shares one toast, taken back once none has it up.
+    pub phone_silent: Option<String>,
     pub chats: Vec<Chat>,
     pub contacts: HashMap<String, Contact>,
     pub conversations: HashMap<ChatId, Conversation>,
@@ -70,6 +78,8 @@ pub struct Account {
     /// microseconds, and repeating it for every chat on every frame made the
     /// whole window slow for as long as the search was open.
     pub search_keys: RefCell<HashMap<String, String>>,
+    /// The open forwarding picker can outgrow the shared phone formatting cache.
+    pub forward_titles: RefCell<HashMap<ChatId, String>>,
     pub typing: HashMap<ChatId, Vec<(String, ChatActivity, Instant)>>,
     pub presence: HashMap<String, crate::app::Presence>,
     pub account_receipts_off: bool,
@@ -77,6 +87,9 @@ pub struct Account {
     pub(crate) avatar_requests: HashSet<String>,
     pub(crate) avatars_full: HashMap<String, Option<PathBuf>>,
     pub(crate) avatar_full_requests: HashSet<String>,
+    /// When each picture was last revalidated, by id and size, so opening a
+    /// chat again within `AVATAR_REVALIDATE` does not ask WhatsApp again.
+    pub(crate) avatar_revalidations: HashMap<(String, bool), Instant>,
     pub(crate) played_told: HashSet<String>,
     /// How far each downloading attachment has got, by chat and message, as
     /// the worker last said.
@@ -159,6 +172,19 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
+    pub statuses: Vec<StatusUpdate>,
+    pub statuses_loaded: bool,
+    pub status_viewer: Option<ChatId>,
+    pub status_index: usize,
+    pub status_videos_asked: std::collections::HashSet<String>,
+    pub status_composing: bool,
+    pub status_text: String,
+    pub status_background: u32,
+    pub status_image: Option<PathBuf>,
+    pub status_caption: String,
+    pub status_posting: Option<(u64, StatusDraft)>,
+    pub status_attempt: u64,
+    pub status_pick_token: u64,
     /// Participating WhatsApp Communities and their linked subgroups.
     pub communities: Vec<crate::model::CommunityInfo>,
     /// Whether a community refresh is currently in flight.
@@ -171,7 +197,32 @@ pub struct Account {
     pub joining_subgroups: HashSet<ChatId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusDraft {
+    pub text: String,
+    pub background: u32,
+    pub image: Option<PathBuf>,
+    pub caption: String,
+}
+
 impl Account {
+    /// The composer's status draft as it is now.
+    pub fn status_draft(&self) -> StatusDraft {
+        StatusDraft {
+            text: self.status_text.clone(),
+            background: self.status_background,
+            image: self.status_image.clone(),
+            caption: self.status_caption.clone(),
+        }
+    }
+
+    /// Forgets the status composer's draft once its post is answered.
+    pub fn clear_status_draft(&mut self) {
+        self.status_text.clear();
+        self.status_image = None;
+        self.status_caption.clear();
+    }
+
     /// Creates isolated chat, draft and backend state for one linked account.
     pub fn new(
         id: AccountId,
@@ -203,6 +254,7 @@ impl Account {
             me_name: None,
             me_about: None,
             link_previews_disabled: false,
+            phone_silent: None,
             chats: Vec::new(),
             contacts: HashMap::new(),
             conversations: HashMap::new(),
@@ -224,6 +276,7 @@ impl Account {
             search_hits: Vec::new(),
             search_due: None,
             search_keys: RefCell::new(HashMap::new()),
+            forward_titles: RefCell::default(),
             typing: HashMap::new(),
             presence: HashMap::new(),
             account_receipts_off: false,
@@ -231,6 +284,7 @@ impl Account {
             avatar_requests: HashSet::new(),
             avatars_full: HashMap::new(),
             avatar_full_requests: HashSet::new(),
+            avatar_revalidations: HashMap::new(),
             played_told: HashSet::new(),
             download_progress: HashMap::new(),
             uploads: Vec::new(),
@@ -284,6 +338,19 @@ impl Account {
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
+            statuses: Vec::new(),
+            statuses_loaded: false,
+            status_viewer: None,
+            status_index: 0,
+            status_videos_asked: std::collections::HashSet::new(),
+            status_composing: false,
+            status_text: String::new(),
+            status_background: crate::ui::updates::BACKGROUNDS[0],
+            status_image: None,
+            status_caption: String::new(),
+            status_posting: None,
+            status_attempt: 0,
+            status_pick_token: 0,
             communities: Vec::new(),
             communities_loading: false,
             selected_community: None,
@@ -315,8 +382,13 @@ impl Account {
             AccountSettings::default()
         };
         resolve_wallpaper_path(&dirs, &mut settings);
-        let backend =
-            Backend::spawn_with_gb(dirs.clone(), waker.clone(), legacy.gb.worker_config());
+        let locale = crate::i18n::resolve(legacy.interface_language);
+        let backend = Backend::spawn_with_gb(
+            dirs.clone(),
+            locale,
+            waker.clone(),
+            legacy.gb.worker_config(),
+        );
         Ok(Self::new(id, dirs, settings, backend))
     }
 
@@ -381,9 +453,50 @@ impl Account {
             self.backend.send(crate::backend::Command::FetchAvatar {
                 id: id.to_owned(),
                 full: false,
+                force: false,
             });
         }
         None
+    }
+
+    /// Asks WhatsApp for a chat's picture again when the remembered copy is
+    /// old, so a picture changed on the phone shows without waiting out the
+    /// cache. A forced lookup shows the cached picture first, and opening the
+    /// chat again within `AVATAR_REVALIDATE` does not ask again (#1062).
+    pub fn revalidate_avatar(&mut self, id: &str, full: bool, now: Instant) {
+        let remembered = if full {
+            &self.avatars_full
+        } else {
+            &self.avatars
+        };
+        let age = remembered
+            .get(id)
+            .and_then(Option::as_ref)
+            .and_then(|path| path.metadata().ok())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok());
+        if age.is_some_and(|age| age < AVATAR_REVALIDATE) {
+            return;
+        }
+        if self
+            .avatar_revalidations
+            .get(&(id.to_owned(), full))
+            .is_some_and(|last| now.duration_since(*last) < AVATAR_REVALIDATE)
+        {
+            return;
+        }
+        self.avatar_revalidations.insert((id.to_owned(), full), now);
+        let requests = if full {
+            &mut self.avatar_full_requests
+        } else {
+            &mut self.avatar_requests
+        };
+        requests.insert(id.to_owned());
+        self.backend.send(crate::backend::Command::FetchAvatar {
+            id: id.to_owned(),
+            full,
+            force: true,
+        });
     }
 
     /// Our phone number, formatted, once WhatsApp has told us.

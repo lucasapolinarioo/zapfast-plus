@@ -4,7 +4,7 @@
 
 <h1 align="center">ZapFast Plus</h1>
 
-<p align="center">Personal fork of <a href="https://github.com/crmne/zapfast">ZapFast</a> (v0.21.3) with GB-inspired privacy, productivity, media, status, and interface options.</p>
+<p align="center">Personal fork of <a href="https://github.com/crmne/zapfast">ZapFast</a> (v0.22.2) with GB-inspired privacy, productivity, media, status, and interface options.</p>
 
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-e01616" alt="Built with Rust"></a>

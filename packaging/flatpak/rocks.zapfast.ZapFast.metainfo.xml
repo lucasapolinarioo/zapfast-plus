@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>rocks.zapfast.ZapFast</id>
-  <name>ZapFast</name>
+  <name>ZapFast Plus</name>
   <summary>A native WhatsApp client</summary>
   <developer id="me.paolino">
     <name>Carmine Paolino</name>
@@ -17,10 +17,10 @@
     with WhatsApp or Meta.</p>
   </description>
   <launchable type="desktop-id">rocks.zapfast.ZapFast.desktop</launchable>
-  <url type="homepage">https://zapfast.rocks/</url>
-  <url type="bugtracker">https://github.com/crmne/zapfast/issues</url>
-  <url type="help">https://zapfast.rocks/getting-started/</url>
-  <url type="vcs-browser">https://github.com/crmne/zapfast</url>
+  <url type="homepage">https://github.com/lucasapolinarioo/zapfast-plus</url>
+  <url type="bugtracker">https://github.com/lucasapolinarioo/zapfast-plus/issues</url>
+  <url type="help">https://github.com/lucasapolinarioo/zapfast-plus#readme</url>
+  <url type="vcs-browser">https://github.com/lucasapolinarioo/zapfast-plus</url>
   <screenshots>
     <screenshot type="default">
       <caption>A conversation with pictures, voice messages and replies</caption>

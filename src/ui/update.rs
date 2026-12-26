@@ -31,7 +31,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
 
     // Fullscreen blurred backdrop covering the entire window behind the modal.
-    egui::Area::new(egui::Id::new("zapfast-update-backdrop"))
+    egui::Area::new(egui::Id::unique("zapfast-update-backdrop"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -56,9 +56,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .corner_radius(CornerRadius::same(theme::RADIUS + 6))
         .inner_margin(Margin::same(24))
         .shadow(palette.modal_shadow());
-
     egui::Window::new(gettext(locale, "New update available"))
-        .id(egui::Id::new("zapfast-update"))
+        .id(egui::Id::unique("zapfast-update"))
         .order(egui::Order::Foreground)
         .title_bar(false)
         .resizable(false)
@@ -220,7 +219,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         );
                     });
                 }
-                DownloadState::Idle | DownloadState::Failed(_) => {
+                // Idle, failed, or a state this build does not know.
+                _ => {
                     if let DownloadState::Failed(error) = &app.update_download {
                         message(ui, error, palette.danger);
                         ui.add_space(8.0);

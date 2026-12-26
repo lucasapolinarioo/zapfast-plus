@@ -66,8 +66,7 @@ fn gb_switch(
     set: fn(&mut crate::gb::GbSettings, bool),
 ) {
     let mut val = get(&app.settings.gb);
-    let palette = app.palette;
-    let resp = widgets::switch(ui, &palette, &mut val);
+    let resp = widgets::switch(ui, &mut val);
     theme::reveal_focus(&resp);
     if resp.changed() {
         set(&mut app.settings.gb, val);
@@ -89,7 +88,7 @@ fn privacy_section(app: &App) -> Section {
         gettext(locale, "Freezes last seen, enables passive receipts (1 local tick), hides typing, pauses auto-replies, and blocks read, audio, status, and call receipts.").into_owned(),
         |ui, app| {
             let mut on = app.settings.gb.ghost_mode;
-            let resp = widgets::switch(ui, &app.palette, &mut on);
+            let resp = widgets::switch(ui, &mut on);
             theme::reveal_focus(&resp);
             if resp.changed() {
                 app.actions.push(Action::GbToggleGhostMode);
@@ -305,7 +304,7 @@ fn privacy_section(app: &App) -> Section {
         gettext(locale, "Hides the selected details in the chat list, revealing them only on hover (Ctrl+Shift+B).").into_owned(),
         |ui, app| {
             let mut on = app.settings.gb.privacy_blur_mode;
-            let resp = widgets::switch(ui, &app.palette, &mut on);
+            let resp = widgets::switch(ui, &mut on);
             theme::reveal_focus(&resp);
             if resp.changed() {
                 app.actions.push(Action::GbTogglePrivacyBlur);
@@ -378,7 +377,7 @@ fn privacy_section(app: &App) -> Section {
         ),
         |ui, app| {
             let mut on = app.settings.gb.dnd_mode;
-            let resp = widgets::switch(ui, &app.palette, &mut on);
+            let resp = widgets::switch(ui, &mut on);
             theme::reveal_focus(&resp);
             if resp.changed() {
                 app.actions.push(Action::GbToggleDnd);
@@ -395,7 +394,7 @@ fn privacy_section(app: &App) -> Section {
         ),
         |ui, app| {
             let mut on = app.settings.gb.always_online;
-            let resp = widgets::switch(ui, &app.palette, &mut on);
+            let resp = widgets::switch(ui, &mut on);
             theme::reveal_focus(&resp);
             if resp.changed() {
                 app.settings.gb.always_online = on;
@@ -1497,7 +1496,7 @@ fn media_status_section(app: &App) -> Section {
         ),
         |ui, app| {
             let mut on = app.settings.gb.status_hd_quality;
-            let resp = widgets::switch(ui, &app.palette, &mut on);
+            let resp = widgets::switch(ui, &mut on);
             theme::reveal_focus(&resp);
             if resp.changed() {
                 app.settings.gb.status_hd_quality = on;
@@ -2412,7 +2411,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
     let mut step_next = false;
     let mut toggle_pause = false;
 
-    let reply_id = egui::Id::new("gb-status-reply-input");
+    let reply_id = egui::Id::unique("gb-status-reply-input");
     let reply_focused = ctx.memory(|m| m.has_focus(reply_id));
 
     if current_flat_idx.is_some() && !reply_focused {
@@ -2738,7 +2737,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                 });
             #[cfg(test)]
             ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("status-scroll-rect"), _output.inner_rect)
+                data.insert_temp(egui::Id::unique("status-scroll-rect"), _output.inner_rect)
             });
         }
     };
@@ -2844,7 +2843,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                         }
                         let hit = ui.interact(
                             seg_rect.expand2(vec2(0.0, 6.0)),
-                            ui.id().with(("status-seg", &entry.sender, seg)),
+                            ui.scope_id().with(("status-seg", &entry.sender, seg)),
                             Sense::click(),
                         );
                         if hit.clicked() {
@@ -3063,11 +3062,64 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                             _ => {
-                                draw_unavailable(
-                                    ui,
-                                    media_rect,
-                                    &gettext(locale, "Media unavailable"),
-                                );
+                                let archive_status = app.statuses.iter().find(|s| s.id == entry.id);
+                                let failed = archive_status.is_some_and(|s| s.download_failed);
+                                if failed {
+                                    let mut err_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    err_ui.add_space((media_rect.height() * 0.38).max(16.0));
+                                    theme::icon(
+                                        &mut err_ui,
+                                        Icon::CircleAlert,
+                                        32.0,
+                                        Color32::from_white_alpha(140),
+                                    );
+                                    err_ui.add_space(8.0);
+                                    theme::text(
+                                        &mut err_ui,
+                                        gettext(locale, "Could not download the picture"),
+                                        theme::regular(13.5),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                    err_ui.add_space(10.0);
+                                    if theme::soft_button(
+                                        &mut err_ui,
+                                        &palette,
+                                        Some(Icon::Refresh),
+                                        &gettext(locale, "Try again"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.actions.push(Action::RetryStatusMedia {
+                                            id: entry.id.clone(),
+                                        });
+                                    }
+                                } else if archive_status.is_some() || !app.statuses_loaded {
+                                    let mut load_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    load_ui.add_space((media_rect.height() * 0.42).max(16.0));
+                                    theme::spinner(&mut load_ui, 28.0, Color32::WHITE);
+                                    load_ui.add_space(10.0);
+                                    theme::text(
+                                        &mut load_ui,
+                                        gettext(locale, "Downloading the picture…"),
+                                        theme::regular(13.0),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                } else {
+                                    draw_unavailable(
+                                        ui,
+                                        media_rect,
+                                        &gettext(locale, "Media unavailable"),
+                                    );
+                                }
                             }
                         },
                         StatusKind::Video => match &entry.media_path {
@@ -3091,7 +3143,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                 }
                                 if let Some(frame) = vstatus.as_ref().and_then(|s| s.frame.clone())
                                 {
-                                    let fsize = frame.size_vec2();
+                                    let fsize = frame.resolution_vec2();
                                     let scale = (media_rect.width() / fsize.x.max(1.0))
                                         .min(media_rect.height() / fsize.y.max(1.0));
                                     let fit =
@@ -3104,7 +3156,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                     );
                                     let hit = ui.interact(
                                         fit,
-                                        ui.id().with(("status-video-hit", &entry.id)),
+                                        ui.scope_id().with(("status-video-hit", &entry.id)),
                                         Sense::click(),
                                     );
                                     if hit.clicked() {
@@ -3139,7 +3191,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                     if ui
                                         .interact(
                                             mute_rect,
-                                            ui.id().with(("status-video-mute", &entry.id)),
+                                            ui.scope_id().with(("status-video-mute", &entry.id)),
                                             Sense::click(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3154,7 +3206,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                     let vresp = ui
                                         .interact(
                                             vrect,
-                                            ui.id().with(("status-video-vol", &entry.id)),
+                                            ui.scope_id().with(("status-video-vol", &entry.id)),
                                             Sense::click_and_drag(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3237,11 +3289,67 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                             _ => {
-                                draw_unavailable(
-                                    ui,
-                                    media_rect,
-                                    &gettext(locale, "Media unavailable"),
-                                );
+                                let archive_status = app.statuses.iter().find(|s| s.id == entry.id);
+                                let failed = archive_status.is_some_and(|s| s.download_failed);
+                                if failed {
+                                    let mut err_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    err_ui.add_space((media_rect.height() * 0.38).max(16.0));
+                                    theme::icon(
+                                        &mut err_ui,
+                                        Icon::CircleAlert,
+                                        32.0,
+                                        Color32::from_white_alpha(140),
+                                    );
+                                    err_ui.add_space(8.0);
+                                    theme::text(
+                                        &mut err_ui,
+                                        gettext(locale, "Could not download the video"),
+                                        theme::regular(13.5),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                    err_ui.add_space(10.0);
+                                    if theme::soft_button(
+                                        &mut err_ui,
+                                        &palette,
+                                        Some(Icon::Refresh),
+                                        &gettext(locale, "Try again"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.actions.push(Action::RetryStatusMedia {
+                                            id: entry.id.clone(),
+                                        });
+                                    }
+                                } else if archive_status.is_some() || !app.statuses_loaded {
+                                    app.actions.push(Action::FetchStatusVideo {
+                                        id: entry.id.clone(),
+                                    });
+                                    let mut load_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(media_rect)
+                                            .layout(Layout::top_down(Align::Center)),
+                                    );
+                                    load_ui.add_space((media_rect.height() * 0.42).max(16.0));
+                                    theme::spinner(&mut load_ui, 28.0, Color32::WHITE);
+                                    load_ui.add_space(10.0);
+                                    theme::text(
+                                        &mut load_ui,
+                                        gettext(locale, "Downloading the video…"),
+                                        theme::regular(13.0),
+                                        Color32::from_white_alpha(180),
+                                    );
+                                } else {
+                                    draw_unavailable(
+                                        ui,
+                                        media_rect,
+                                        &gettext(locale, "Media unavailable"),
+                                    );
+                                }
                             }
                         },
                         StatusKind::Text => {
@@ -3319,7 +3427,11 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                         );
                         theme::paint_icon(ui, Icon::ChevronLeft, left_btn, 22.0, Color32::WHITE);
                         if ui
-                            .interact(left_btn, ui.id().with("gb-status-prev"), Sense::click())
+                            .interact(
+                                left_btn,
+                                ui.scope_id().with("gb-status-prev"),
+                                Sense::click(),
+                            )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -3338,7 +3450,11 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                         );
                         theme::paint_icon(ui, Icon::ChevronRight, right_btn, 22.0, Color32::WHITE);
                         if ui
-                            .interact(right_btn, ui.id().with("gb-status-next"), Sense::click())
+                            .interact(
+                                right_btn,
+                                ui.scope_id().with("gb-status-next"),
+                                Sense::click(),
+                            )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -3648,7 +3764,7 @@ fn show_chat_privacy_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         .map(|c| app.chat_title(c))
         .unwrap_or_else(|| app.display_name(chat));
 
-    let draft_id = egui::Id::new("gb-chat-privacy-draft");
+    let draft_id = egui::Id::unique("gb-chat-privacy-draft");
     let stored: Option<(String, ChatPrivacyOverride, ChatMediaVisibility)> =
         ui.data_mut(|d| d.get_temp(draft_id));
     let (mut draft, mut media_vis) = match stored {
@@ -3834,7 +3950,7 @@ fn show_call_blocker_dialog(app: &mut App, ui: &mut egui::Ui) {
 
     ui.horizontal(|ui| {
         let mut block_unknown = app.settings.gb.block_unknown_callers;
-        let resp = widgets::switch(ui, &palette, &mut block_unknown);
+        let resp = widgets::switch(ui, &mut block_unknown);
         theme::reveal_focus(&resp);
         if resp.changed() {
             app.settings.gb.block_unknown_callers = block_unknown;

@@ -23,7 +23,7 @@ On Linux:
 | Account list | `~/.config/zapfast/accounts.json` | Which numbers are linked here and which one is showing |
 | Session keys | `~/.local/state/zapfast/accounts/<id>/session.db` | Deleting it unlinks that number |
 | Message archive | `~/.local/state/zapfast/accounts/<id>/archive.db` | Encrypted; the only copy of history WhatsApp will not send again |
-| Per-number settings | `~/.local/state/zapfast/accounts/<id>/settings.json` | Notifications, receipts, typing, automatic downloads, background history, the last open chat, the chat-list chip or label, and the wallpaper |
+| Per-number settings | `~/.local/state/zapfast/accounts/<id>/settings.json` | Notifications, receipts, typing, automatic downloads, background history, the last open chat, the chat-list chip or label, the theme, and the wallpaper |
 | Stickers and packs | `~/.local/state/zapfast/accounts/<id>/stickers/` | Plain WebP files; each pack is a folder |
 | Wallpaper image | `~/.local/state/zapfast/accounts/<id>/wallpaper.jpg` | Copy of the chosen picture (or `.png`, `.webp`, `.gif`) |
 | Attachments, avatars | `~/.cache/zapfast/accounts/<id>/` | Safe to delete; available files download again when viewed |
@@ -34,6 +34,12 @@ On Linux:
 Back up the archive if you need its history. WhatsApp sends only recent
 history to a new device, although ZapFast can request some older messages from
 the phone. Clearing the media cache makes ZapFast download attachments again.
+Each cached file's name starts with a digest of its chat and message, so one
+message's download never replaces another's; a document's own name follows it.
+A message deleted for everyone, or deleted for you, takes its downloaded file
+out of the media cache, unless another message uses the same file; a deleted
+for everyone message also keeps no copy of its original in the archive. Files
+in a download folder you chose stay.
 Expired attachments may still be available through the phone.
 If a downloaded file has gone when you try to open it, ZapFast says so and its
 message offers the download again, without a restart.
@@ -74,7 +80,8 @@ On macOS, settings, state, and the logs are in
 
 On first start, ZapFast moves the corresponding `fastsapp` directories (or
 `fastwhatsapp` from earlier versions), including the session, archive, saved
-stickers, and window state. Existing ZapFast directories are never overwritten.
+stickers, and the remembered window size and position. Existing ZapFast
+directories are never overwritten.
 Quit FastsApp first; launching ZapFast while it is running brings the existing
 window forward. A single-number setup from before 0.19 moves into
 `accounts/1/` on first start, keyring key included; if that cannot finish (a
@@ -145,8 +152,10 @@ name or description, in the interface language or in English.
   without doodles.
 - **Zoom**: interface scale, also `Ctrl+Plus`, `Ctrl+Minus` and `Ctrl+0`.
 - **Language**: the interface language, or **Auto** to follow the system.
-  Brazilian Portuguese, German, Spanish, Italian, French, Russian, Simplified
-  Chinese, Traditional Chinese, Turkish, Indonesian, and Dutch are available; otherwise English.
+  Brazilian Portuguese, European Portuguese, German, Spanish, Italian, French,
+  Russian, Simplified Chinese, Traditional Chinese, Turkish, Indonesian,
+  Javanese, Sundanese, Dutch, and Polish are available; otherwise English. Auto picks Brazilian Portuguese
+  for a Brazilian system and European Portuguese for any other Portuguese one.
   Message contents, names, and logs are never translated.
 - **Custom title bar** (Windows and Linux, off by default): ZapFast draws
   its own title bar instead of the desktop's. The window buttons sit in the
@@ -193,14 +202,6 @@ name or description, in the interface language or in English.
 - **Locked chats code**: the local code that opens the **Locked** tab. It hides
   chats and adds no encryption beyond the encrypted message archive.
 
-**Calls**
-
-- **Microphone** and **Speaker** select the input and output for new voice
-  and video calls across all accounts. Choose **System default** to follow
-  the operating system for either device. Voice messages keep using the
-  system default. **Refresh devices** updates both lists after connecting
-  a headset.
-
 **Notifications**
 
 - **Desktop notifications**: for chats you are not looking at. Muted chats stay
@@ -226,13 +227,39 @@ name or description, in the interface language or in English.
   chat, here or on another device, starts over. In groups, a mention of you or a reply to you always
   notifies. Settings for this account.
 
+**Audio and video**
+
+- **Microphone**: what voice messages record from and calls send. **System
+  default** follows the system's own default microphone as it changes.
+- **Speaker**: what voice messages, videos, calls, their ringing, and the
+  notification sounds ZapFast plays itself play through (the system sound,
+  and on macOS every sound that plays with a notification, follow the
+  system). The change waits until nothing plays: a sound already playing,
+  or a video left paused, keeps the previous speaker until it ends or is
+  closed, and the sounds after it use the new one. The next call starts on it.
+- **Camera**: what video calls send. **First camera** is the first camera the
+  machine reports, since cameras have no system default.
+
+Each is kept in `settings.json` by the system's own id for the device, which
+is what finds it again, so a renamed device keeps its place, together with the
+name it was listed under. One that is unplugged stays picked and is shown by
+that name as not connected (a choice saved by an older version shows its id
+until the device is seen again, and a device seen under a new name takes it);
+until it comes back the default stands in for it, and a call says so, by name.
+The menus on the arrows of the call screen's mute, camera and speaker buttons
+change only the call that is running, and the speaker button silences that
+call here without changing anything saved. The lists are read again each time
+Settings opens.
+
 **Privacy**
 
 - **Send read receipts**: the blue ticks others see, subject to the account
   setting below. When account read receipts are off, read ticks are also hidden
   on outgoing direct messages in the conversation, chat list, and Message info,
   as on the phone. Group receipts and voice-message played receipts are
-  unaffected.
+  unaffected. With account read receipts off, reading a direct message still
+  tells your own devices, so your phone stops counting it as unread; the sender
+  is not told.
 - **Show when you are typing**: send typing and recording state.
 - **Last seen**, **Online**, **Profile photo**, **About**, **Groups**, **Read
   receipts**, **Calls**: your WhatsApp account privacy, stored on WhatsApp's
@@ -269,7 +296,14 @@ name or description, in the interface language or in English.
   at once. Empty uses `ALL_PROXY` or `HTTPS_PROXY` from the environment and
   honors `NO_PROXY`. A call's signaling goes through the proxy, but its audio
   and video do not: they travel over UDP straight to WhatsApp's call relays,
-  which see this computer's address.
+  which see this computer's address. ZapFast remembers approval for the
+  current proxy's protocol, host, and port. Changing any of those makes
+  ZapFast ask again. Changing only the username or password keeps approval.
+  On a ringing call, **Accept** opens the warning when the proxy still needs
+  approval. Choose **Answer anyway** to answer or **Decline** to reject the
+  call. If the proxy is already approved, **Accept** answers immediately.
+  For a call link, the join confirmation includes the warning when the
+  proxy needs approval.
 - **GIPHY API key**: for GIF search, unless the build includes one. Set
   `ZAPFAST_GIPHY_KEY` at compile time to include a default key. The earlier
   `FASTSAPP_GIPHY_KEY` remains a fallback for existing builds.

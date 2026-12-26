@@ -157,6 +157,20 @@ fn static_download_url() -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    crate::proxy::https_ready();
+    let mut builder = reqwest::blocking::Client::builder()
+        .user_agent(format!("ZapFastPlus/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120));
+    if let Some(proxy) = crate::proxy::reqwest_proxy() {
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Could not build HTTP client for FFmpeg download: {e}"))
+}
+
 fn provision_managed_ffmpeg() -> Result<PathBuf, String> {
     let (url, kind) = static_download_url().ok_or_else(|| {
         "No bundled FFmpeg build is available for this platform. Please install ffmpeg.".to_owned()
@@ -167,16 +181,7 @@ fn provision_managed_ffmpeg() -> Result<PathBuf, String> {
         .ok_or_else(|| "Invalid managed FFmpeg directory".to_owned())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create FFmpeg dir: {e}"))?;
 
-    let mut builder = reqwest::blocking::Client::builder()
-        .user_agent(format!("ZapFastPlus/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(120));
-    if let Some(proxy) = crate::proxy::reqwest_proxy() {
-        builder = builder.proxy(proxy);
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("Could not build HTTP client for FFmpeg download: {e}"))?;
+    let client = http_client()?;
 
     let archive_path = dir.join(format!("ffmpeg-download.{kind}"));
     let mut response = client
@@ -287,5 +292,11 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("bin")
         );
+    }
+
+    #[test]
+    fn http_client_installs_crypto_provider_and_builds() {
+        assert!(http_client().is_ok());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 }

@@ -1992,7 +1992,7 @@ pub fn match_auto_reply<'a>(
 
 /// Current local hour (`0..=23`).
 pub fn current_local_hour() -> u8 {
-    jiff::Zoned::now().hour().clamp(0, 23) as u8
+    jiff::ZonedDateTime::now().hour().clamp(0, 23) as u8
 }
 
 /// Minimum seconds between automatic replies to the same chat.
@@ -2198,7 +2198,7 @@ pub fn export_chat_media(
 /// Formats a Unix timestamp as `DD/MM HH:MM` in local time for reminders/schedules/statuses.
 pub fn format_local_short(ts: i64) -> String {
     jiff::Timestamp::from_second(ts)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map(|z| {
             format!(
                 "{:02}/{:02} {:02}:{:02}",

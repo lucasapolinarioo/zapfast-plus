@@ -352,14 +352,9 @@ pub struct Chat {
     pub unread_mention: Option<String>,
     /// This chat's own voice message speed; `None` follows Settings.
     pub voice_speed: Option<f32>,
-    /// True if this group is a WhatsApp Community parent container (`<parent>`).
-    pub is_community: bool,
-    /// True if this subgroup is a Community's default Announcements channel.
-    pub is_community_announce: bool,
-    /// Parent Community JID when this group is a subgroup of a Community (`<linked_parent>`).
-    pub community_parent: Option<ChatId>,
-    /// Resolved human-readable name of the parent Community (hydrated by `polish_chat`).
-    pub community_name: Option<String>,
+    pub parent_group_jid: Option<ChatId>,
+    pub is_parent_group: bool,
+    pub is_default_sub_group: bool,
 }
 
 /// A group's permissions and admins, as its metadata says. Kept in the
@@ -406,11 +401,6 @@ pub struct LastMessage {
 }
 
 impl LastMessage {
-    /// `summary` with its content label in `locale`.
-    pub fn summary_in(&self, locale: crate::i18n::Locale) -> std::borrow::Cow<'_, str> {
-        self.localized(locale, &self.summary)
-    }
-
     /// `full` with its content label in `locale`.
     pub fn full_in(&self, locale: crate::i18n::Locale) -> std::borrow::Cow<'_, str> {
         self.localized(locale, &self.full)
@@ -460,16 +450,15 @@ impl Chat {
             notification_sound: None,
             unread_mention: None,
             voice_speed: None,
-            is_community: false,
-            is_community_announce: false,
-            community_parent: None,
-            community_name: None,
+            parent_group_jid: None,
+            is_parent_group: false,
+            is_default_sub_group: false,
         }
     }
 
     /// Newsletter publishing permissions are not supported by this client.
     pub fn can_send(&self) -> bool {
-        !self.read_only && !self.left && !self.is_community && self.kind != ChatKind::Broadcast
+        !self.read_only && !self.left && !self.is_parent_group && self.kind != ChatKind::Broadcast
     }
 
     /// A followed WhatsApp channel (newsletter).
@@ -600,6 +589,21 @@ impl Chat {
     }
 }
 
+/// Whether a name is only a phone number, grouped or as WhatsApp masks it
+/// (`+55∙∙∙∙∙∙∙∙12`) for someone not in the contacts: no saved name.
+pub fn is_number_only(name: &str) -> bool {
+    name.chars().any(|c| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '(' | ')' | '-' | '\u{2219}'))
+}
+
+/// Whether `id` is an AI bot's chat (Meta AI, or an agent such as Muse).
+pub fn is_bot(id: &str) -> bool {
+    id.rsplit_once('@')
+        .is_some_and(|(_, server)| server == "bot")
+}
+
 /// Extracts digits from a `<phone>@s.whatsapp.net` id.
 pub fn phone_of(id: &str) -> Option<&str> {
     let (user, server) = id.split_once('@')?;
@@ -690,6 +694,27 @@ impl Message {
     pub fn known_to_phone(&self) -> bool {
         !timer_notice_id(&self.id)
             && !(self.from_me && matches!(self.status, Delivery::Pending | Delivery::Failed))
+    }
+
+    /// Whether a group admin may delete this message for everyone on its
+    /// sender's behalf: someone else's message in a group, from a person the
+    /// revoke can name, and neither a notice nor an entry only this computer
+    /// has (a call record). The server checks the admin rights.
+    pub fn admin_revocable(&self) -> bool {
+        !self.from_me
+            && !local_message_id(&self.id)
+            && ChatKind::from_id(&self.chat) == ChatKind::Group
+            && !matches!(self.content, Content::DisappearingTimer { .. })
+            && self.sender.split_once('@').is_some_and(|(user, server)| {
+                !user.is_empty() && matches!(server, "s.whatsapp.net" | "lid")
+            })
+    }
+
+    /// Our own photo, video, sticker or file that WhatsApp does not hold yet.
+    /// As in WhatsApp, it can't be starred, pinned, forwarded or deleted for
+    /// everyone until it is sent.
+    pub fn unsent_media(&self) -> bool {
+        !self.known_to_phone() && self.content.media().is_some()
     }
 
     /// Returns a valid individual sender only for an incoming, non-revoked group message.
@@ -876,7 +901,6 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
-        /// Optional audio track attached to a WhatsApp audio sticker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio: Option<StickerAudio>,
     },
@@ -1078,6 +1102,9 @@ pub struct InteractiveCard {
     pub body: String,
     pub buttons: Vec<InteractiveButton>,
     pub image: Option<Media>,
+    /// The message's own document; carousel cards remain image-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<InteractiveDocument>,
     /// Unrenderable attachments, forms, or missing message text.
     pub needs_phone: bool,
     /// Independent carousel cards, in wire order. No protocol ids or keys.
@@ -1085,6 +1112,14 @@ pub struct InteractiveCard {
     pub carousel: Vec<InteractiveCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InteractiveDocument {
+    pub media: Media,
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1129,6 +1164,10 @@ pub struct PollState {
     /// Latest decrypted votes only. Derived on load, never stored in content JSON.
     #[serde(skip)]
     pub votes: Vec<PollVoter>,
+    /// Hidden-name polls show counts only, never who voted. Derived from the
+    /// creation protobuf on load, never stored in content JSON.
+    #[serde(skip)]
+    pub hide_voter_names: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1157,8 +1196,55 @@ impl Default for PollDraft {
     }
 }
 
+/// Why a poll draft is not ready to be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollRefusal {
+    /// The question is empty or too long.
+    Question,
+    /// There are not enough answers, or one is empty or too long.
+    Answers,
+    /// Two answers are the same.
+    SameAnswers,
+}
+
+impl PollRefusal {
+    /// The refusal in `locale`. Literal calls, so xgettext extracts each.
+    pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Question => {
+                crate::i18n::gettext(locale, "Enter a question of up to 255 characters.")
+            }
+            Self::Answers => {
+                crate::i18n::gettext(locale, "Add 2–12 answers, each with 1–100 characters.")
+            }
+            Self::SameAnswers => crate::i18n::gettext(locale, "Each answer must be different."),
+        }
+    }
+
+    /// The refusal whose text, as the worker sends it back, is `written`.
+    pub fn of_text(
+        locale: crate::i18n::Locale,
+        written: &str,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        [Self::Question, Self::Answers, Self::SameAnswers]
+            .into_iter()
+            .find(|refusal| refusal.to_string() == written)
+            .map(|refusal| refusal.said(locale))
+    }
+}
+
+impl std::fmt::Display for PollRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Question => "Enter a question of up to 255 characters.",
+            Self::Answers => "Add 2–12 answers, each with 1–100 characters.",
+            Self::SameAnswers => "Each answer must be different.",
+        })
+    }
+}
+
 impl PollDraft {
-    pub fn validated(&self) -> Result<Self, &'static str> {
+    pub fn validated(&self) -> Result<Self, PollRefusal> {
         let question = self.question.trim().to_owned();
         let options: Vec<String> = self
             .options
@@ -1166,18 +1252,18 @@ impl PollDraft {
             .map(|option| option.trim().to_owned())
             .collect();
         if question.is_empty() || question.chars().count() > 255 {
-            return Err("Enter a question of up to 255 characters.");
+            return Err(PollRefusal::Question);
         }
         if !(2..=12).contains(&options.len())
             || options
                 .iter()
                 .any(|option| option.is_empty() || option.chars().count() > 100)
         {
-            return Err("Add 2–12 answers, each with 1–100 characters.");
+            return Err(PollRefusal::Answers);
         }
         let mut unique = std::collections::HashSet::new();
         if options.iter().any(|option| !unique.insert(option)) {
-            return Err("Each answer must be different.");
+            return Err(PollRefusal::SameAnswers);
         }
         Ok(Self {
             question,
@@ -1219,6 +1305,11 @@ pub struct MediaItem {
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
     pub thumbnail: Option<Vec<u8>>,
+    /// The message's sender, carried so the viewer's header can name them
+    /// even when the message is no longer loaded in memory.
+    pub sender: String,
+    /// Group sender's push name at receipt time, if any.
+    pub sender_name: Option<String>,
 }
 
 impl MediaItem {
@@ -1237,6 +1328,8 @@ impl MediaItem {
         content: &Content,
         thumbnail: Option<&[u8]>,
         exists: impl Fn(&Path) -> bool,
+        sender: &str,
+        sender_name: Option<&str>,
     ) -> Vec<MediaItem> {
         let item = |card, video, view_once, path, thumbnail: Option<&[u8]>| MediaItem {
             id: id.to_owned(),
@@ -1246,6 +1339,8 @@ impl MediaItem {
             view_once,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
+            sender: sender.to_owned(),
+            sender_name: sender_name.map(str::to_owned),
         };
         if let Some(kind) = content.gallery_kind() {
             let path = content
@@ -1302,6 +1397,8 @@ impl MediaItem {
             &message.content,
             message.thumbnail.as_deref(),
             Path::is_file,
+            &message.sender,
+            message.sender_name.as_deref(),
         )
     }
 }
@@ -1331,16 +1428,17 @@ impl Content {
     }
 
     /// The first line of the text the archive search looks at that contains
-    /// `query`, trimmed, or `None` when no line has it.
+    /// `query`, trimmed, or `None` when no line has it. Case and accents do
+    /// not matter, as in the archive's search.
     pub fn text_matching(&self, query: &str) -> Option<String> {
-        let needle = query.trim().to_lowercase();
+        let needle = crate::util::search_key(query.trim());
         if needle.is_empty() {
             return None;
         }
         self.searchable_fields()
             .into_iter()
             .flat_map(str::lines)
-            .find(|line| line.to_lowercase().contains(&needle))
+            .find(|line| crate::util::search_key(line).contains(&needle))
             .map(|line| line.trim().to_owned())
     }
 
@@ -1348,7 +1446,10 @@ impl Content {
     /// a preview is built from the same set.
     fn searchable_fields(&self) -> Vec<&str> {
         match self {
-            Self::Text { text, .. } | Self::Interactive { text, .. } => vec![text],
+            Self::Text { text, .. } => vec![text],
+            Self::Interactive { text, .. } => std::iter::once(text.as_str())
+                .chain(self.document_name())
+                .collect(),
             Self::Image { caption, .. } | Self::Video { caption, .. } => {
                 caption.as_deref().into_iter().collect()
             }
@@ -1364,6 +1465,20 @@ impl Content {
             Self::Contact { display_name, .. } => vec![display_name],
             Self::Location { name, .. } => name.as_deref().into_iter().collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The sender's name for a standalone or interactive document.
+    pub fn document_name(&self) -> Option<&str> {
+        match self {
+            Self::Document { file_name, .. } => Some(file_name),
+            Self::Interactive {
+                card: Some(card), ..
+            } => card
+                .document
+                .as_ref()
+                .map(|document| document.file_name.as_str()),
+            _ => None,
         }
     }
 
@@ -1444,7 +1559,13 @@ impl Content {
     /// Whether [`Self::summary`] starts with a content label such as "Photo"
     /// rather than the message's own text.
     pub fn labelled(&self) -> bool {
-        !matches!(self, Self::Text { .. } | Self::Interactive { .. })
+        match self {
+            Self::Interactive {
+                card: Some(card), ..
+            } => card.document.is_some() && card.body.is_empty() && card.buttons.is_empty(),
+            Self::Text { .. } | Self::Interactive { .. } => false,
+            _ => true,
+        }
     }
 
     /// [`Self::summary`] with its content label in `locale`.
@@ -1453,6 +1574,10 @@ impl Content {
         // line is built in the reader's language rather than only its label.
         if let Self::DisappearingTimer { seconds } = self {
             return disappearing_summary(locale, *seconds);
+        }
+        if let Self::Unsupported { what } = self {
+            let summary = format!("Unsupported message ({})", unsupported_kind(locale, what));
+            return localized_summary(locale, &summary).into_owned();
         }
         let summary = self.summary();
         if self.labelled() {
@@ -1464,7 +1589,10 @@ impl Content {
 
     /// [`Self::full_summary`] with its content label in `locale`.
     pub fn full_summary_in(&self, locale: crate::i18n::Locale) -> String {
-        if matches!(self, Self::DisappearingTimer { .. }) {
+        if matches!(
+            self,
+            Self::DisappearingTimer { .. } | Self::Unsupported { .. }
+        ) {
             return self.summary_in(locale);
         }
         let summary = self.full_summary();
@@ -1629,7 +1757,10 @@ impl Content {
             | Self::Sticker { media, .. } => Some(media),
             Self::Interactive {
                 card: Some(card), ..
-            } => card.image.as_ref(),
+            } => card
+                .image
+                .as_ref()
+                .or_else(|| card.document.as_ref().map(|document| &document.media)),
             _ => None,
         }
     }
@@ -1677,9 +1808,93 @@ impl Content {
         }
     }
 
+    /// An audio sticker's sound, when this is one.
+    pub fn sticker_audio(&self) -> Option<&StickerAudio> {
+        match self {
+            Self::Sticker { audio, .. } => audio.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Keeps the sound file `old`, another copy of this audio sticker,
+    /// downloaded where this copy has none.
+    fn keep_sticker_audio(&mut self, old: &Content) {
+        if let (
+            Self::Sticker {
+                audio: Some(new), ..
+            },
+            Some(old),
+        ) = (&mut *self, old.sticker_audio())
+            && new.path.is_none()
+        {
+            new.path = old.path.clone();
+        }
+    }
+
+    /// The name of a document that arrives without one.
+    pub const UNNAMED_DOCUMENT: &'static str = "Document";
+
+    /// Fills in what a caption edit leaves out from `old`, the message it
+    /// edits. WhatsApp sends the new caption alone, without the attachment's
+    /// name, size, type or length, so taking the edit as it came turned a
+    /// file into an unnamed "Document" of 0 bytes (#1515).
+    pub fn keep_attachment_details(&mut self, old: &Content) {
+        if std::mem::discriminant(self) != std::mem::discriminant(old) {
+            return;
+        }
+        // An edit that names its file describes it in full.
+        if let (
+            Self::Document {
+                file_name, pages, ..
+            },
+            Self::Document {
+                file_name: old_name,
+                pages: old_pages,
+                ..
+            },
+        ) = (&mut *self, old)
+            && file_name == Self::UNNAMED_DOCUMENT
+        {
+            file_name.clone_from(old_name);
+            *pages = pages.or(*old_pages);
+        }
+        if let (
+            Self::Video {
+                seconds, gif, note, ..
+            },
+            Self::Video {
+                seconds: old_seconds,
+                gif: old_gif,
+                note: old_note,
+                ..
+            },
+        ) = (&mut *self, old)
+        {
+            *seconds = seconds.or(*old_seconds);
+            *gif |= old_gif;
+            *note |= old_note;
+        }
+        if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
+            if new.mime.is_empty() {
+                new.mime.clone_from(&old.mime);
+            }
+            if new.size == 0 {
+                new.size = old.size;
+            }
+            if new.width.is_none() || new.height.is_none() {
+                (new.width, new.height) = (old.width, old.height);
+            }
+            if new.album.is_none() {
+                new.album.clone_from(&old.album);
+            }
+        }
+    }
+
     /// Carries downloaded file paths over from `old` when rederiving content
-    /// from the raw protobuf: the main attachment and each carousel card's image.
+    /// from the raw protobuf: the main attachment, a motion photo's clip, an
+    /// audio sticker's sound and each carousel card's image.
     pub fn keep_local_paths(&mut self, old: &Content) {
+        self.keep_sticker_audio(old);
         if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
             new.path = old.path.clone();
             new.view_once |= old.view_once;
@@ -1692,17 +1907,6 @@ impl Content {
         ) = (&mut *self, old)
         {
             *new = Some(old.clone());
-        }
-        if let (
-            Self::Sticker {
-                audio: Some(new), ..
-            },
-            Self::Sticker {
-                audio: Some(old), ..
-            },
-        ) = (&mut *self, old)
-        {
-            new.path = old.path.clone();
         }
         if let (
             Self::Interactive {
@@ -1721,10 +1925,55 @@ impl Content {
         }
     }
 
+    /// Applies an edit of an attachment's caption: takes only the caption
+    /// from `edited` and keeps everything else this copy has (file name,
+    /// size, duration, downloaded file), which an edit does not carry.
+    /// Returns false when `edited` is not a caption edit of the same kind of
+    /// attachment, so the caller can apply it as it stands.
+    pub fn apply_caption_edit(&mut self, edited: &Content) -> bool {
+        match (self, edited) {
+            (
+                Self::Document {
+                    caption: old_caption,
+                    ..
+                },
+                Self::Document {
+                    caption: new_caption,
+                    ..
+                },
+            )
+            | (
+                Self::Image {
+                    caption: old_caption,
+                    ..
+                },
+                Self::Image {
+                    caption: new_caption,
+                    ..
+                },
+            )
+            | (
+                Self::Video {
+                    caption: old_caption,
+                    ..
+                },
+                Self::Video {
+                    caption: new_caption,
+                    ..
+                },
+            ) => {
+                *old_caption = new_caption.clone();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Takes the files that `other`, another copy of the same message,
     /// downloaded where this copy has none: the attachment, a motion photo's
     /// clip, and each carousel card's image. A file this copy has stays.
     pub fn fill_local_paths(&mut self, other: &Content) {
+        self.keep_sticker_audio(other);
         if let (Some(new), Some(old)) = (self.media_mut(), other.media()) {
             if new.path.is_none() {
                 new.path = old.path.clone();
@@ -1735,18 +1984,6 @@ impl Content {
             Self::Image { motion: new, .. },
             Self::Image {
                 motion: Some(old), ..
-            },
-        ) = (&mut *self, other)
-            && new
-                .as_ref()
-                .is_none_or(|new| new.path.is_none() && old.path.is_some())
-        {
-            *new = Some(old.clone());
-        }
-        if let (
-            Self::Sticker { audio: new, .. },
-            Self::Sticker {
-                audio: Some(old), ..
             },
         ) = (&mut *self, other)
             && new
@@ -1818,7 +2055,10 @@ impl Content {
             | Self::Sticker { media, .. } => Some(media),
             Self::Interactive {
                 card: Some(card), ..
-            } => card.image.as_mut(),
+            } => card
+                .image
+                .as_mut()
+                .or_else(|| card.document.as_mut().map(|document| &mut document.media)),
             _ => None,
         }
     }
@@ -1933,9 +2173,30 @@ fn disappearing_summary(locale: crate::i18n::Locale, seconds: u32) -> String {
         .unwrap_or_else(|| crate::i18n::gettext(locale, "Disappearing messages").into_owned())
 }
 
+/// What stands in for a message this device could not open, said in `locale`.
+/// The worker files the kind as a word, or a placeholder as its whole
+/// sentence; a word a later build files is shown as it is.
+pub fn unsupported_kind(locale: crate::i18n::Locale, what: &str) -> std::borrow::Cow<'_, str> {
+    match what {
+        "group invite" => crate::i18n::pgettext(locale, "unsupported message", "group invite"),
+        "event" => crate::i18n::pgettext(locale, "unsupported message", "event"),
+        "product" => crate::i18n::pgettext(locale, "unsupported message", "product"),
+        "payment" => crate::i18n::pgettext(locale, "unsupported message", "payment"),
+        "call" => crate::i18n::pgettext(locale, "unsupported message", "call"),
+        "message" => crate::i18n::pgettext(locale, "unsupported message", "message"),
+        "Waiting for this message. Open WhatsApp on your phone" => crate::i18n::gettext(
+            locale,
+            "Waiting for this message. Open WhatsApp on your phone",
+        ),
+        "edited message" => crate::i18n::gettext(locale, "edited message"),
+        other => std::borrow::Cow::Borrowed(other),
+    }
+}
+
 /// `summary` with the content label it starts with, such as "Photo" or
 /// "Voice message", in `locale`. What follows the label (a caption, a file
-/// name, a length) stays as it is. A summary of text must not come here: a
+/// name, a length) stays as it is, except the kind of an unsupported message,
+/// which is said in the language too. A summary of text must not come here: a
 /// message that reads "Location: home" is the sender's words.
 pub fn localized_summary(locale: crate::i18n::Locale, summary: &str) -> std::borrow::Cow<'_, str> {
     // The longest label that fits, so "Video message" is not read as "Video".
@@ -1950,11 +2211,25 @@ pub fn localized_summary(locale: crate::i18n::Locale, summary: &str) -> std::bor
     let Some(label) = label else {
         return std::borrow::Cow::Borrowed(summary);
     };
+    let rest = &summary[label.len()..];
     let translated = summary_label(locale, label);
-    if translated == label {
+    // The kind of an unsupported message is the worker's word, as its label
+    // is, so a stored preview or quote says it in the language too.
+    let kind = (label == "Unsupported message")
+        .then(|| {
+            rest.strip_prefix(" (")
+                .and_then(|kind| kind.strip_suffix(')'))
+        })
+        .flatten()
+        .map(|kind| (kind, unsupported_kind(locale, kind)));
+    if translated == label && kind.as_ref().is_none_or(|(kind, said)| said == kind) {
         return std::borrow::Cow::Borrowed(summary);
     }
-    std::borrow::Cow::Owned(format!("{translated}{}", &summary[label.len()..]))
+    let rest = match kind {
+        Some((_, said)) => format!(" ({said})"),
+        None => rest.to_owned(),
+    };
+    std::borrow::Cow::Owned(format!("{translated}{rest}"))
 }
 
 /// `label: caption` with the caption whole, for a row that wraps it.
@@ -2012,7 +2287,8 @@ impl Media {
     }
 }
 
-/// A motion photo's clip. Its download keys stay in the archive.
+/// A second file a message plays on request: a motion photo's clip or an
+/// audio sticker's sound. Its download keys stay in the archive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
     /// Decrypted downloaded file.
@@ -2182,6 +2458,10 @@ pub struct Contact {
     /// words; only a contact saved with a separate first name has one.
     pub first_name: Option<String>,
     pub push_name: Option<String>,
+    /// Whether the phone's address book has this person saved. A chat's
+    /// name or a push name alone does not make a saved contact, so a
+    /// status audience built from saved contacts reads this.
+    pub saved: bool,
 }
 
 impl Contact {
@@ -2218,12 +2498,64 @@ pub enum Page {
     Chats,
     /// Every call of the account, newest first.
     Calls,
+    Updates,
     Status,
     /// WhatsApp Communities and their linked subgroups.
     Communities,
     Settings,
     Wallpaper,
 }
+
+/// One status update in the account's status feed. Statuses live for 24
+/// hours after they are posted; the worker prunes the ones past that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusUpdate {
+    /// The protocol message id of the post.
+    pub id: String,
+    /// Who posted it: a contact, or us for our own posts.
+    pub sender: ChatId,
+    /// The poster's display name when the post carried one.
+    pub sender_name: Option<String>,
+    /// Unix seconds the post was made.
+    pub timestamp: i64,
+    /// Whether we posted it, from this device or another of ours.
+    pub from_me: bool,
+    /// The post itself: text or a picture, with a caption for the picture.
+    pub content: Content,
+    /// A text status's background, as 0xAARRGGBB, when it carried one.
+    pub background: Option<u32>,
+    /// Whether this device has already shown the post.
+    pub viewed: bool,
+    /// Whether the post's picture could not be downloaded; the viewer offers
+    /// a retry while the post is live.
+    #[serde(default)]
+    pub download_failed: bool,
+}
+
+impl StatusUpdate {
+    /// The poster's name to show, falling back to the id's number.
+    pub fn display_name(&self) -> String {
+        self.sender_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_owned())
+            .unwrap_or_else(|| {
+                self.sender
+                    .split('@')
+                    .next()
+                    .unwrap_or(&self.sender)
+                    .to_owned()
+            })
+    }
+
+    /// Whether the post is still within its 24-hour life at `now` (unix secs).
+    pub fn is_live(&self, now: i64) -> bool {
+        now - self.timestamp < STATUS_LIFE_SECS
+    }
+}
+
+/// How long a status update stays in the feed, in seconds.
+pub const STATUS_LIFE_SECS: i64 = 24 * 60 * 60;
 
 /// Which side of a call this account was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2480,73 +2812,42 @@ pub enum PictureSource {
     Pasted(Arc<Vec<u8>>),
 }
 
-/// Active tool in the full-window picture editor before sending an attachment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PictureEditTool {
-    #[default]
-    Crop,
-    Paint,
-    Blur,
-}
-
-/// Visual operation of one freehand brush stroke in the picture editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PictureStrokeKind {
-    Paint { color: [u8; 4] },
-    Blur,
-}
-
-/// One freehand paint or blur stroke recorded in rotated-picture pixel space.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PictureStroke {
-    pub kind: PictureStrokeKind,
-    /// Brush diameter in rotated-picture pixels.
-    pub width: f32,
-    /// Polyline points `[x, y]` in rotated-picture pixels.
-    pub points: Vec<[f32; 2]>,
+pub struct InspectedPicture {
+    pub width: u32,
+    pub height: u32,
+    pub file: PictureFile,
 }
 
-impl PictureStroke {
-    fn turned_clockwise(&self, old_height: u32) -> Self {
-        let h = old_height as f32;
-        Self {
-            kind: self.kind,
-            width: self.width,
-            points: self.points.iter().map(|&[x, y]| [h - y, x]).collect(),
-        }
-    }
-
-    fn turned_counter_clockwise(&self, old_width: u32) -> Self {
-        let w = old_width as f32;
-        Self {
-            kind: self.kind,
-            width: self.width,
-            points: self.points.iter().map(|&[x, y]| [y, w - x]).collect(),
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct PictureFile {
+    pub hash: String,
+    pub bytes: egui::load::Bytes,
 }
 
-/// A staged picture on its way to being cropped, drawn on, blurred and sent.
+impl PartialEq for PictureFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct PictureEdit {
     /// The staged attachment it replaces, named rather than numbered, so that
     /// removing another attachment cannot point it at a different picture.
     pub target: crate::app::AttachmentId,
     pub source: PictureSource,
+    /// The source file as the editor opened on it. A pasted picture has none.
+    pub file: Option<PictureFile>,
     /// The source picture's own size, before any turn.
     pub width: u32,
     pub height: u32,
     pub crop: PictureCrop,
     /// Quarter turns clockwise already applied to the source.
     pub turns: u8,
-    /// Active editing tool (`Crop`, `Paint`, or `Blur`).
-    pub tool: PictureEditTool,
-    /// Current RGBA color for the Paint brush.
-    pub brush_color: [u8; 4],
-    /// Brush diameter as a fraction of the picture's longest side (`0.008..=0.09`).
-    pub brush_size_frac: f32,
-    /// Freehand paint and blur strokes in rotated-picture pixel coordinates.
-    pub strokes: Vec<PictureStroke>,
+    pub marks: Vec<Mark>,
+    pub undone: Vec<Mark>,
+    pub drawing: Option<Mark>,
+    pub blocks: BlockColours,
 }
 
 impl PictureEdit {
@@ -2565,31 +2866,123 @@ impl PictureEdit {
         Self {
             target,
             source,
+            file: None,
             width: width.max(1),
             height: height.max(1),
             crop: PictureCrop::full(width, height),
             turns: 0,
-            tool: PictureEditTool::Crop,
-            brush_color: Self::DEFAULT_BRUSH_COLOR,
-            brush_size_frac: Self::DEFAULT_BRUSH_SIZE_FRAC,
-            strokes: Vec::new(),
+            marks: Vec::new(),
+            undone: Vec::new(),
+            drawing: None,
+            blocks: BlockColours::Unread,
         }
     }
 
-    /// Reopens a previously edited picture preserving crop, rotation, and strokes.
-    pub fn from_origin(target: crate::app::AttachmentId, origin: PictureOrigin) -> Self {
+    /// The editor on a staged file, as it was just read.
+    pub fn of_file(
+        target: crate::app::AttachmentId,
+        path: PathBuf,
+        read: InspectedPicture,
+    ) -> Self {
         Self {
-            target,
-            source: origin.source,
-            width: origin.width.max(1),
-            height: origin.height.max(1),
+            file: Some(read.file),
+            ..Self::new(target, PictureSource::File(path), read.width, read.height)
+        }
+    }
+
+    /// The editor reopened on a picture edited before, with its crop, turn
+    /// and marks as they were left.
+    pub fn reopened(target: crate::app::AttachmentId, origin: PictureOrigin) -> Self {
+        Self {
             crop: origin.crop,
             turns: origin.turns,
-            tool: PictureEditTool::Crop,
-            brush_color: Self::DEFAULT_BRUSH_COLOR,
-            brush_size_frac: Self::DEFAULT_BRUSH_SIZE_FRAC,
-            strokes: origin.strokes,
+            marks: origin.marks,
+            file: origin.file,
+            ..Self::new(target, origin.source, origin.width, origin.height)
         }
+    }
+
+    /// What applying the edit writes, and what reopening it starts from.
+    pub fn origin(&self) -> PictureOrigin {
+        PictureOrigin {
+            source: self.source.clone(),
+            file: self.file.clone(),
+            width: self.width,
+            height: self.height,
+            crop: self.crop,
+            turns: self.turns,
+            marks: self.marks.clone(),
+        }
+    }
+
+    /// Starts a mark at `at`, in the source's own pixels. The crop tool
+    /// draws nothing. Pixelating asks again for block colours that could not
+    /// be read.
+    pub fn begin_mark(&mut self, brush: Brush, at: Point) {
+        if brush.tool == PictureTool::Pixelate && self.blocks == BlockColours::Failed {
+            self.blocks = BlockColours::Unread;
+        }
+        self.drawing = Mark::start(brush, self.inside(at), self.width, self.height);
+    }
+
+    /// Carries the mark being drawn to `at`. A pen only takes a point once
+    /// it is at least `step` pixels from the last one.
+    pub fn extend_mark(&mut self, at: Point, step: f32) {
+        let at = self.inside(at);
+        if let Some(mark) = &mut self.drawing {
+            mark.extend(at, step);
+        }
+    }
+
+    /// Keeps the mark being drawn, unless it came to nothing. A new mark
+    /// leaves nothing for Redo.
+    pub fn finish_mark(&mut self) {
+        if let Some(mark) = self.drawing.take()
+            && mark.visible(self.width, self.height)
+        {
+            self.marks.push(mark);
+            self.undone.clear();
+        }
+    }
+
+    /// Picks another tool for the brush. The mark being drawn is kept as it
+    /// stands, since only the tool that began it sees the pointer let go.
+    pub fn pick_tool(&mut self, brush: &mut Brush, tool: PictureTool) {
+        if brush.tool != tool {
+            self.finish_mark();
+            brush.tool = tool;
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(mark) = self.marks.pop() {
+            self.undone.push(mark);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(mark) = self.undone.pop() {
+            self.marks.push(mark);
+        }
+    }
+
+    /// Whether the block colours are still to be asked for: only pixelating
+    /// needs them, and reading them decodes the whole picture.
+    pub fn wants_blocks(&self, tool: PictureTool) -> bool {
+        self.blocks == BlockColours::Unread
+            && (tool == PictureTool::Pixelate
+                || self
+                    .marks
+                    .iter()
+                    .any(|mark| matches!(mark, Mark::Pixelate { .. })))
+    }
+
+    /// A point held inside the source picture.
+    fn inside(&self, [x, y]: Point) -> Point {
+        [
+            x.clamp(0.0, self.width as f32),
+            y.clamp(0.0, self.height as f32),
+        ]
     }
 
     /// The source turned to the side the crop is measured in.
@@ -2601,7 +2994,6 @@ impl PictureEdit {
         }
     }
 
-    /// Turns the picture, carrying the selection and strokes round with it.
     pub fn turned(self, clockwise: bool) -> Self {
         let (width, height) = self.displayed_size();
         let crop = if clockwise {
@@ -2609,17 +3001,6 @@ impl PictureEdit {
         } else {
             self.crop.turned_counter_clockwise(width)
         };
-        let strokes = self
-            .strokes
-            .iter()
-            .map(|stroke| {
-                if clockwise {
-                    stroke.turned_clockwise(height)
-                } else {
-                    stroke.turned_counter_clockwise(width)
-                }
-            })
-            .collect();
         Self {
             turns: if clockwise {
                 (self.turns + 1) % 4
@@ -2627,7 +3008,6 @@ impl PictureEdit {
                 (self.turns + 3) % 4
             },
             crop,
-            strokes,
             ..self
         }
     }
@@ -2638,7 +3018,9 @@ impl PictureEdit {
         Self {
             crop: PictureCrop::full(self.width, self.height),
             turns: 0,
-            strokes: Vec::new(),
+            marks: Vec::new(),
+            undone: Vec::new(),
+            drawing: None,
             ..self
         }
     }
@@ -2650,11 +3032,346 @@ impl PictureEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PictureOrigin {
     pub source: PictureSource,
+    pub file: Option<PictureFile>,
     pub width: u32,
     pub height: u32,
     pub crop: PictureCrop,
     pub turns: u8,
-    pub strokes: Vec<PictureStroke>,
+    pub marks: Vec<Mark>,
+}
+
+pub type Point = [f32; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureTool {
+    Crop,
+    Pen,
+    Highlighter,
+    Arrow,
+    Rectangle,
+    Pixelate,
+}
+
+impl PictureTool {
+    pub const ALL: [Self; 6] = [
+        Self::Crop,
+        Self::Pen,
+        Self::Highlighter,
+        Self::Arrow,
+        Self::Rectangle,
+        Self::Pixelate,
+    ];
+
+    pub fn inked(self) -> bool {
+        !matches!(self, Self::Crop | Self::Pixelate)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Red,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    White,
+    Black,
+}
+
+impl Ink {
+    pub const ALL: [Self; 7] = [
+        Self::Red,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::White,
+        Self::Black,
+    ];
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Red => [235, 64, 52],
+            Self::Yellow => [250, 204, 21],
+            Self::Green => [34, 197, 94],
+            Self::Blue => [59, 130, 246],
+            Self::Purple => [168, 85, 247],
+            Self::White => [255, 255, 255],
+            Self::Black => [17, 17, 17],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thickness {
+    Thin,
+    Medium,
+    Thick,
+}
+
+impl Thickness {
+    pub fn pixels(self, width: u32, height: u32) -> f32 {
+        let share = match self {
+            Self::Thin => 0.004,
+            Self::Medium => 0.008,
+            Self::Thick => 0.016,
+        };
+        (width.max(height) as f32 * share).max(2.0)
+    }
+}
+
+pub const HIGHLIGHTER_SPREAD: f32 = 3.0;
+pub const HIGHLIGHTER_ALPHA: u8 = 102;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Brush {
+    pub tool: PictureTool,
+    pub ink: Ink,
+    pub thickness: Thickness,
+}
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self {
+            tool: PictureTool::Pen,
+            ink: Ink::Red,
+            thickness: Thickness::Medium,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    Pen {
+        points: Vec<Point>,
+        ink: Ink,
+        width: f32,
+    },
+    Highlighter {
+        points: Vec<Point>,
+        ink: Ink,
+        width: f32,
+    },
+    Arrow {
+        from: Point,
+        to: Point,
+        ink: Ink,
+        width: f32,
+    },
+    Rectangle {
+        from: Point,
+        to: Point,
+        ink: Ink,
+        width: f32,
+    },
+    Pixelate {
+        from: Point,
+        to: Point,
+    },
+}
+
+impl Mark {
+    pub fn bounds(&self, width: u32, height: u32) -> [Point; 2] {
+        let around = |points: &[Point], room: f32| {
+            points.iter().fold(
+                [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]],
+                |[low, high], [x, y]| {
+                    [
+                        [low[0].min(x - room), low[1].min(y - room)],
+                        [high[0].max(x + room), high[1].max(y + room)],
+                    ]
+                },
+            )
+        };
+        match self {
+            Self::Pen { points, width, .. } | Self::Highlighter { points, width, .. } => {
+                around(points, *width)
+            }
+            Self::Arrow {
+                from, to, width, ..
+            } => {
+                let [one, other] = arrow_barbs(*from, *to, *width);
+                around(&[*from, *to, one, other], *width)
+            }
+            Self::Rectangle {
+                from, to, width, ..
+            } => around(&[*from, *to], *width),
+            Self::Pixelate { from, to } => around(&[*from, *to], pixel_block(width, height) as f32),
+        }
+    }
+
+    fn start(brush: Brush, at: Point, width: u32, height: u32) -> Option<Self> {
+        let ink = brush.ink;
+        let line = brush.thickness.pixels(width, height);
+        Some(match brush.tool {
+            PictureTool::Crop => return None,
+            PictureTool::Pen => Self::Pen {
+                points: vec![at],
+                ink,
+                width: line,
+            },
+            PictureTool::Highlighter => Self::Highlighter {
+                points: vec![at],
+                ink,
+                width: line * HIGHLIGHTER_SPREAD,
+            },
+            PictureTool::Arrow => Self::Arrow {
+                from: at,
+                to: at,
+                ink,
+                width: line,
+            },
+            PictureTool::Rectangle => Self::Rectangle {
+                from: at,
+                to: at,
+                ink,
+                width: line,
+            },
+            PictureTool::Pixelate => Self::Pixelate { from: at, to: at },
+        })
+    }
+
+    fn extend(&mut self, at: Point, step: f32) {
+        match self {
+            Self::Pen { points, .. } | Self::Highlighter { points, .. } => {
+                let far = points
+                    .last()
+                    .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= step);
+                if far {
+                    points.push(at);
+                }
+            }
+            Self::Arrow { to, .. } | Self::Rectangle { to, .. } | Self::Pixelate { to, .. } => {
+                *to = at;
+            }
+        }
+    }
+
+    fn visible(&self, width: u32, height: u32) -> bool {
+        let sized = |from: &Point, to: &Point| (from[0] - to[0]).hypot(from[1] - to[1]) >= 1.0;
+        match self {
+            Self::Pen { .. } | Self::Highlighter { .. } => true,
+            Self::Arrow { from, to, .. } | Self::Rectangle { from, to, .. } => sized(from, to),
+            Self::Pixelate { from, to } => {
+                sized(from, to) && !pixel_cells(*from, *to, width, height).is_empty()
+            }
+        }
+    }
+
+    pub fn rgba(&self) -> Option<[u8; 4]> {
+        let ([r, g, b], alpha) = match self {
+            Self::Pen { ink, .. } | Self::Arrow { ink, .. } | Self::Rectangle { ink, .. } => {
+                (ink.rgb(), u8::MAX)
+            }
+            Self::Highlighter { ink, .. } => (ink.rgb(), HIGHLIGHTER_ALPHA),
+            Self::Pixelate { .. } => return None,
+        };
+        Some([r, g, b, alpha])
+    }
+}
+
+pub fn arrow_barbs(from: Point, to: Point, width: f32) -> [Point; 2] {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let length = dx.hypot(dy).max(f32::EPSILON);
+    let head = (width * 4.0).min(length * 0.6);
+    let (ux, uy) = (dx / length, dy / length);
+    let (sin, cos) = std::f32::consts::FRAC_PI_6.sin_cos();
+    [-1.0f32, 1.0].map(|side| {
+        let (rx, ry) = (ux * cos - side * uy * sin, side * ux * sin + uy * cos);
+        [to[0] - rx * head, to[1] - ry * head]
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockColours {
+    Unread,
+    Reading,
+    Read(std::sync::Arc<PictureBlocks>),
+    Failed,
+}
+
+impl BlockColours {
+    pub fn read(&self) -> Option<&PictureBlocks> {
+        match self {
+            Self::Read(blocks) => Some(blocks),
+            Self::Unread | Self::Reading | Self::Failed => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureBlocks {
+    block: u32,
+    columns: u32,
+    colours: Vec<[u8; 4]>,
+}
+
+impl PictureBlocks {
+    pub fn new(width: u32, height: u32, average: impl Fn([u32; 4]) -> [u8; 4]) -> Self {
+        let block = pixel_block(width, height);
+        let columns = width.div_ceil(block);
+        let colours = (0..height.div_ceil(block))
+            .flat_map(|row| {
+                (0..columns).map(move |column| {
+                    let (x, y) = (column * block, row * block);
+                    [x, y, (x + block).min(width), (y + block).min(height)]
+                })
+            })
+            .map(average)
+            .collect();
+        Self {
+            block,
+            columns,
+            colours,
+        }
+    }
+
+    pub fn colour(&self, [left, top, ..]: [u32; 4]) -> Option<[u8; 4]> {
+        let at = (top / self.block) * self.columns + left / self.block;
+        self.colours.get(at as usize).copied()
+    }
+}
+
+pub fn pixel_block(width: u32, height: u32) -> u32 {
+    (width.max(height) / 60).max(8)
+}
+
+pub fn pixel_cells(from: Point, to: Point, width: u32, height: u32) -> Vec<[u32; 4]> {
+    let block = pixel_block(width, height);
+    let span = |a: f32, b: f32, limit: u32| {
+        let low = (a.min(b).max(0.0) as u32 / block) * block;
+        let high = (a.max(b).max(0.0).ceil() as u32).min(limit);
+        (low, high)
+    };
+    let (left, right) = span(from[0], to[0], width);
+    let (top, bottom) = span(from[1], to[1], height);
+    let mut cells = Vec::new();
+    for y in (top..bottom).step_by(block as usize) {
+        for x in (left..right).step_by(block as usize) {
+            cells.push([x, y, (x + block).min(width), (y + block).min(height)]);
+        }
+    }
+    cells
+}
+
+pub fn turned_point([x, y]: Point, turns: u8, width: u32, height: u32) -> Point {
+    let (w, h) = (width as f32, height as f32);
+    match turns % 4 {
+        1 => [h - y, x],
+        2 => [w - x, h - y],
+        3 => [y, w - x],
+        _ => [x, y],
+    }
+}
+
+pub fn unturned_point([x, y]: Point, turns: u8, width: u32, height: u32) -> Point {
+    let (w, h) = (width as f32, height as f32);
+    match turns % 4 {
+        1 => [y, h - x],
+        2 => [w - x, h - y],
+        3 => [w - y, x],
+        _ => [x, y],
+    }
 }
 
 /// Media source type for the built-in sticker creator.
@@ -2833,6 +3550,8 @@ pub enum InfoView {
     Media(MediaTab),
     /// A group's permissions, for its admins.
     Permissions,
+    /// Every member of a group, with a search over them.
+    Members,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
@@ -2936,37 +3655,33 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
-    /// Multi-chat bulk send / broadcast dialog.
     GbBroadcast,
-    /// Schedules a message to be sent later to `chat`.
     GbScheduleMessage(ChatId),
-    /// Confirms sending a sticker before dispatch.
     GbConfirmSticker,
-    /// Confirms sending a voice note before dispatch.
     GbConfirmVoice,
-    /// Confirms starting a voice or video call.
     GbConfirmCall {
         chat: ChatId,
         video: bool,
     },
-    /// Allows highlighting and copying any substring of a message.
     GbSelectText(String),
-    /// Sets a custom wallpaper colour or image for a single conversation.
     GbChatWallpaper(ChatId),
-    /// In-app web reader / integrated browser dialog (module 26).
     GbBrowser,
-    /// Per-contact or per-group privacy overrides dialog (modules 9 & 10).
     GbChatPrivacy(ChatId),
-    /// Incoming call blocker rules manager (module 11).
     GbCallBlocker,
-    /// Selective archive message and media cleanup dialog (module 25).
     GbSelectiveCleanup,
-    /// Local encrypted `.zfbackup` backup and restore dialog (module 75).
     GbBackupRestore,
-    /// Encrypted `.zftransfer` device-to-device history transfer dialog (module 76).
     GbHistoryTransfer,
-    /// Active and queued attachment downloads manager (module 42).
     GbDownloads,
+    ConfirmCallWithoutProxy {
+        chat: ChatId,
+        video: bool,
+        proxy: crate::proxy::CallProxyKey,
+    },
+    ConfirmJoinCallLink {
+        token: String,
+        video: bool,
+        proxy: Option<crate::proxy::CallProxyKey>,
+    },
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -3144,14 +3859,60 @@ pub enum Action {
     },
     /// Opens the new-call list over the Calls list, or closes it.
     ShowNewCall(bool),
+    /// Opens one poster's statuses in the Updates page's viewer.
+    OpenStatusSender(ChatId),
+    /// Closes the status viewer.
+    CloseStatusViewer,
+    /// Steps through the open poster's statuses.
+    NextStatus,
+    PreviousStatus,
+    /// Opens the status composer, or closes it.
+    ComposeStatus,
+    /// Posts the composer's text status on its background.
+    PostStatusText {
+        text: String,
+        background: u32,
+    },
+    /// Picks a picture for the status composer.
+    PickStatusImage,
+    /// Posts the composer's picture with its caption.
+    PostStatusImage {
+        path: PathBuf,
+        caption: Option<String>,
+    },
+    /// The viewer shows this status: it is marked viewed here and on
+    /// WhatsApp, if the window shows it to the person.
+    MarkStatusViewed {
+        id: String,
+        sender: ChatId,
+    },
+    /// Downloads a status picture or video again, after a failure.
+    RetryStatusMedia {
+        id: String,
+    },
+    /// The viewer shows a video status that has not downloaded yet: it is
+    /// asked for once.
+    FetchStatusVideo {
+        id: String,
+    },
+    /// Places a call the reader agreed may skip the proxy.
+    CallWithoutProxy {
+        chat: ChatId,
+        video: bool,
+        proxy: crate::proxy::CallProxyKey,
+    },
     /// Answers the ringing incoming call.
     AnswerCall,
+    /// Confirms answering this generation around the proxy.
+    AnswerCallWithoutProxy(u64, crate::proxy::CallProxyKey),
     /// Declines the ringing incoming call.
     DeclineCall,
     /// Ends the current call.
     HangupCall,
     /// Mutes or unmutes the current call's microphone.
     SetCallMuted(bool),
+    /// Silences the call's speaker here, or lets it play again; the peer is not told.
+    SetCallSpeakerMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
     /// Rebinds the current call's microphone; `None` is the system default.
@@ -3360,6 +4121,14 @@ pub enum Action {
     StartRecording,
     CancelRecording,
     SendRecording,
+    /// Pauses the voice recording, keeping what it has so far, or records
+    /// again after a pause.
+    PauseRecording,
+    ResumeRecording,
+    /// Plays or pauses what a paused recording has so far.
+    PlayRecording,
+    /// Plays a paused recording from a fraction from 0 to 1.
+    SeekRecording(f32),
     /// Drops a voice message the worker refused to send.
     DiscardUnsentVoice,
     /// Opens a downloaded image in ZapFast's native preview. Only the file
@@ -3407,6 +4176,11 @@ pub enum Action {
     /// takes it, and says so when neither works.
     OpenLog(PathBuf),
     OpenFolder(PathBuf),
+    ShowFileInFolder {
+        chat: ChatId,
+        message: String,
+        path: PathBuf,
+    },
     /// Saves a copy of a downloaded attachment where the person chooses.
     ExportChat {
         chat: ChatId,
@@ -3422,8 +4196,16 @@ pub enum Action {
         files: Vec<(PathBuf, String)>,
     },
     OpenUrl(String),
+    /// Joins a call link once its confirmation is accepted.
+    JoinCallLink {
+        token: String,
+        video: bool,
+        proxy: Option<crate::proxy::CallProxyKey>,
+    },
     CopyText(String),
     CopyImage(PathBuf),
+    /// Copies a downloaded file (such as a video) to the system clipboard's file list.
+    CopyFile(PathBuf),
     /// Closes the toast at this index. Only errors wait to be dismissed.
     DismissToast(usize),
     /// Starts a reply to a message in the open chat.
@@ -3492,6 +4274,13 @@ pub enum Action {
     Attach {
         documents: bool,
     },
+    /// Opens the camera to take a photo for the open chat.
+    OpenCamera,
+    /// Closes the camera without taking a photo.
+    CloseCamera,
+    /// Stages the camera's current frame as a photo and opens the cropper
+    /// on it, closing the camera.
+    TakePhoto,
     /// Opens or closes the composer tools menu.
     SetComposerTools(bool),
     SendFiles(Vec<PathBuf>),
@@ -3627,6 +4416,20 @@ pub enum Action {
         start: usize,
         end: usize,
     },
+    /// Copies the composer's selected character range.
+    CopyComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Copies and removes the composer's selected character range.
+    CutComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Selects the composer's whole draft.
+    SelectComposerAll,
+    /// Pastes the clipboard into the composer through the keyboard path.
+    PasteComposer,
     /// Fetches one GIF result's animated preview when its tile shows.
     FetchGifAnimation {
         id: String,
@@ -3699,6 +4502,14 @@ pub enum Action {
     ShowArchived(bool),
     /// Shows or hides the starred messages in the left panel.
     ToggleStarred,
+    /// Shows or leaves the unread chats of every account, in the left panel.
+    ShowAllUnread(bool),
+    /// Opens a chat listed among every account's unread ones, in its own
+    /// account.
+    OpenUnreadIn {
+        account: AccountId,
+        chat: ChatId,
+    },
     /// Mutes (`true`) or unmutes every followed channel.
     MuteAllChannels(bool),
     /// Joins the group of the invite being previewed.
@@ -3762,6 +4573,9 @@ pub enum Action {
     MessageCursor(crate::ui::list_nav::Step),
     /// Gives the open chat's message list keyboard focus.
     FocusMessages,
+    /// Makes a clicked message the open chat's current message and gives
+    /// the list focus, without the ring a keyboard move shows.
+    PointMessage(String),
     /// Opens a message's context menu in the open chat, from the keyboard.
     OpenMessageMenu(String),
     /// The menu asked for by `OpenMessageMenu` is open: stop asking, so it
@@ -3867,12 +4681,13 @@ pub enum Action {
     RemoveGroupPicture(ChatId),
     /// Sets or resets (`None`) the folder for new downloads.
     SetDownloadFolder(Option<PathBuf>),
-    SetCallAudio(crate::settings::CallAudioSettings),
-    RefreshCallAudio,
     /// Keeps archived chats archived when a new message comes, or not.
     SetKeepChatsArchived(bool),
     /// Saves the proxy setting and reconnects. Empty follows the environment.
     SetProxy(String),
+    /// Picks the microphone, speaker or camera every recording, sound and call uses; `None` is
+    /// the system default (the first camera, for video).
+    SetPreferredDevice(crate::calls::DeviceKind, Option<String>),
     /// Plays a notification sound once, as a preview.
     PreviewSound(crate::settings::NotificationSound),
     ZoomBy(f32),
@@ -3943,7 +4758,9 @@ pub enum Action {
     ApplyPictureEdit,
     /// Closes the cropper, leaving the staged picture as it was.
     CancelPictureEdit,
-    /// Removes all pending attachments.
+    /// Read the colours the open editor paints pixelated regions in.
+    SamplePicture,
+    /// Removes all pending attachments and keeps the composer draft.
     ClearPending,
     /// Saves settings and forwards GB privacy/media flags to every worker.
     GbSyncSettings,
@@ -4251,6 +5068,13 @@ mod tests {
             "case does not matter"
         );
         assert_eq!(text.text_matching("nowhere"), None);
+        assert_eq!(
+            super::Content::text("Oi\nVocê vem?")
+                .text_matching("voce")
+                .as_deref(),
+            Some("Você vem?"),
+            "accents do not matter either"
+        );
         assert_eq!(
             text.text_matching("  "),
             None,
@@ -4567,20 +5391,208 @@ mod tests {
     fn resetting_puts_the_picture_back_the_way_it_started() {
         let mut edit =
             PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
-        edit.strokes.push(PictureStroke {
-            kind: PictureStrokeKind::Blur,
-            width: 24.0,
-            points: vec![[100.0, 50.0]],
-        });
-        let turned = edit.turned(true);
-        assert_eq!(turned.strokes[0].points, vec![[550.0, 100.0]]);
-        let back = turned.turned(false);
-        assert_eq!(back.strokes[0].points, vec![[100.0, 50.0]]);
-        let reset = back.reset();
+        drawn(&mut edit, [100.0, 50.0], [120.0, 60.0]);
+        let reset = edit.turned(true).reset();
         assert_eq!(reset.turns, 0, "the turn goes back too");
         assert_eq!(reset.displayed_size(), (800, 600));
         assert_eq!(reset.crop, PictureCrop::full(800, 600));
-        assert!(reset.strokes.is_empty(), "strokes are cleared on reset");
+        assert!(reset.marks.is_empty(), "marks are cleared on reset");
+    }
+
+    fn pen() -> super::Brush {
+        super::Brush::default()
+    }
+
+    fn drawn(edit: &mut PictureEdit, from: super::Point, to: super::Point) {
+        edit.begin_mark(pen(), from);
+        edit.extend_mark(to, 1.0);
+        edit.finish_mark();
+    }
+
+    #[test]
+    fn a_point_turned_and_turned_back_lands_where_it_started() {
+        use super::{turned_point, unturned_point};
+        let (width, height) = (800, 600);
+        let point = [100.0, 50.0];
+        // A quarter clockwise puts the top-left corner at the top right of
+        // a picture 600 wide.
+        assert_eq!(turned_point([0.0, 0.0], 1, width, height), [600.0, 0.0]);
+        assert_eq!(turned_point(point, 1, width, height), [550.0, 100.0]);
+        assert_eq!(turned_point(point, 2, width, height), [700.0, 550.0]);
+        assert_eq!(turned_point(point, 3, width, height), [50.0, 700.0]);
+        for turns in 0..8 {
+            let shown = turned_point(point, turns, width, height);
+            assert_eq!(
+                unturned_point(shown, turns, width, height),
+                point,
+                "{turns}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_takes_the_latest_mark_back_and_redo_returns_it() {
+        let mut edit =
+            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
+        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
+        drawn(&mut edit, [30.0, 30.0], [40.0, 40.0]);
+        assert_eq!(edit.marks.len(), 2);
+        let latest = edit.marks[1].clone();
+        edit.undo();
+        assert_eq!(edit.marks.len(), 1);
+        edit.redo();
+        assert_eq!(edit.marks.last(), Some(&latest));
+        edit.undo();
+        edit.undo();
+        edit.undo();
+        assert!(edit.marks.is_empty(), "nothing left to undo");
+        edit.redo();
+        assert_eq!(edit.marks.len(), 1, "the oldest comes back first");
+        drawn(&mut edit, [50.0, 50.0], [60.0, 60.0]);
+        edit.redo();
+        assert_eq!(edit.marks.len(), 2);
+        assert!(edit.undone.is_empty());
+    }
+
+    #[test]
+    fn picking_another_tool_keeps_the_mark_being_drawn() {
+        let mut edit =
+            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
+        let mut brush = pen();
+        edit.begin_mark(brush, [10.0, 10.0]);
+        edit.extend_mark([20.0, 20.0], 1.0);
+        edit.pick_tool(&mut brush, super::PictureTool::Pen);
+        assert!(edit.drawing.is_some(), "the tool in use goes on drawing");
+        edit.pick_tool(&mut brush, super::PictureTool::Crop);
+        assert_eq!(brush.tool, super::PictureTool::Crop);
+        assert!(edit.drawing.is_none());
+        assert_eq!(edit.marks.len(), 1, "the line so far is kept");
+        edit.undo();
+        assert!(edit.marks.is_empty(), "and Undo takes it back");
+    }
+
+    #[test]
+    fn marks_stay_inside_the_picture_and_shapes_need_some_size() {
+        let mut edit =
+            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
+        let arrow = super::Brush {
+            tool: super::PictureTool::Arrow,
+            ..pen()
+        };
+        edit.begin_mark(arrow, [5.0, 5.0]);
+        edit.finish_mark();
+        assert!(edit.marks.is_empty(), "a click draws no arrow");
+        edit.begin_mark(arrow, [-50.0, 5.0]);
+        edit.extend_mark([900.0, 700.0], 1.0);
+        edit.finish_mark();
+        assert!(matches!(
+            edit.marks[0],
+            super::Mark::Arrow {
+                from: [0.0, 5.0],
+                to: [800.0, 600.0],
+                ..
+            }
+        ));
+        edit.begin_mark(pen(), [5.0, 5.0]);
+        edit.finish_mark();
+        assert_eq!(edit.marks.len(), 2);
+        edit.begin_mark(
+            super::Brush {
+                tool: super::PictureTool::Crop,
+                ..pen()
+            },
+            [5.0, 5.0],
+        );
+        assert!(edit.drawing.is_none());
+    }
+
+    /// A drag along the picture's top edge spans no rows, so it pixelates
+    /// nothing and leaves nothing to undo.
+    #[test]
+    fn a_pixelated_region_without_a_block_is_not_kept() {
+        let mut edit =
+            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
+        let pixelate = super::Brush {
+            tool: super::PictureTool::Pixelate,
+            ..pen()
+        };
+        edit.begin_mark(pixelate, [10.0, -5.0]);
+        edit.extend_mark([200.0, -40.0], 1.0);
+        edit.finish_mark();
+        assert!(edit.marks.is_empty(), "nothing pixelated along the edge");
+        edit.begin_mark(pixelate, [10.0, 0.0]);
+        edit.extend_mark([200.0, 3.0], 1.0);
+        edit.finish_mark();
+        assert_eq!(edit.marks.len(), 1, "a sliver still covers a row of blocks");
+    }
+
+    #[test]
+    fn reset_takes_the_marks_away_and_a_turn_keeps_them() {
+        let mut edit =
+            PictureEdit::new(0, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600);
+        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
+        drawn(&mut edit, [30.0, 30.0], [40.0, 40.0]);
+        edit.undo();
+        let turned = edit.clone().turned(true);
+        assert_eq!(turned.marks, edit.marks, "marks are in the source's pixels");
+        let reset = turned.reset();
+        assert!(reset.marks.is_empty());
+        assert!(reset.undone.is_empty(), "nothing to redo after a reset");
+    }
+
+    #[test]
+    fn reopening_an_edit_keeps_its_marks() {
+        let mut edit =
+            PictureEdit::new(3, PictureSource::File(PathBuf::from("photo.jpg")), 800, 600)
+                .turned(true);
+        drawn(&mut edit, [10.0, 10.0], [20.0, 20.0]);
+        let again = PictureEdit::reopened(3, edit.origin());
+        assert_eq!(again.marks, edit.marks);
+        assert_eq!((again.turns, again.crop), (edit.turns, edit.crop));
+    }
+
+    #[test]
+    fn lines_keep_their_weight_against_the_picture() {
+        use super::Thickness;
+        assert_eq!(Thickness::Medium.pixels(1000, 400), 8.0);
+        assert_eq!(Thickness::Thick.pixels(300, 2000), 32.0);
+        assert_eq!(
+            Thickness::Thin.pixels(100, 100),
+            2.0,
+            "never thinner than 2"
+        );
+    }
+
+    #[test]
+    fn pixelated_blocks_cover_the_region_on_the_pictures_grid() {
+        use super::{pixel_block, pixel_cells};
+        assert_eq!(pixel_block(100, 100), 8);
+        assert_eq!(pixel_block(1200, 900), 20);
+        // From the middle of one block to the middle of another: both whole.
+        let cells = pixel_cells([12.0, 3.0], [21.0, 9.0], 100, 100);
+        assert_eq!(
+            cells,
+            [
+                [8, 0, 16, 8],
+                [16, 0, 24, 8],
+                [8, 8, 16, 16],
+                [16, 8, 24, 16]
+            ]
+        );
+        // Dragged backwards, and past the edge, the blocks stay inside.
+        let edge = pixel_cells([100.0, 100.0], [95.0, 97.0], 100, 100);
+        assert_eq!(edge, [[88, 96, 96, 100], [96, 96, 100, 100]]);
+    }
+
+    #[test]
+    fn an_arrows_barbs_spread_back_from_its_point() {
+        let [left, right] = super::arrow_barbs([0.0, 0.0], [100.0, 0.0], 5.0);
+        assert!(left[0] < 100.0 && right[0] < 100.0);
+        assert!(
+            (left[1] + right[1]).abs() < 1e-4,
+            "symmetric about the shaft"
+        );
+        assert!((left[0] - (100.0 - 20.0 * 30f32.to_radians().cos())).abs() < 1e-3);
     }
 
     use super::*;
@@ -4679,6 +5691,88 @@ mod tests {
         let mut new = content(None, [None, None]);
         new.keep_local_paths(&old);
         assert_eq!(new, old);
+
+        let sticker = |path: Option<&str>, sound: Option<&str>| Content::Sticker {
+            media: image(path),
+            animated: false,
+            audio: Some(StickerAudio {
+                mime: "audio/ogg".into(),
+                seconds: Some(1),
+                size: 100,
+                path: sound.map(PathBuf::from),
+                state: MediaState::Idle,
+            }),
+        };
+        let old = sticker(Some("/sticker.webp"), Some("/sound.ogg"));
+        let mut new = sticker(None, None);
+        new.keep_local_paths(&old);
+        assert_eq!(new, old);
+        let mut cached = sticker(Some("/sticker.webp"), None);
+        cached.forget_files_in(std::path::Path::new("/"));
+        assert_eq!(cached, sticker(None, None));
+    }
+
+    /// Checks that a caption edit, which carries no file name, size or
+    /// duration, keeps the stored attachment's own, and that other edits are
+    /// not applied.
+    #[test]
+    fn caption_edit_keeps_the_attachments_name_and_size() {
+        let document =
+            |file_name: &str, size: u64, path: Option<&str>, caption: &str| Content::Document {
+                media: Media {
+                    mime: "application/pdf".into(),
+                    size,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: path.map(PathBuf::from),
+                    state: MediaState::Idle,
+                    view_once: false,
+                },
+                file_name: file_name.into(),
+                caption: Some(caption.into()),
+                pages: None,
+            };
+        let mut stored = document("report.pdf", 2048, Some("/report.pdf"), "Old");
+        let edit = document("", 0, None, "New");
+        assert!(stored.apply_caption_edit(&edit));
+        assert_eq!(
+            stored,
+            document("report.pdf", 2048, Some("/report.pdf"), "New")
+        );
+
+        let video =
+            |seconds: Option<u32>, size: u64, path: Option<&str>, caption: &str| Content::Video {
+                caption: Some(caption.into()),
+                media: Media {
+                    mime: "video/mp4".into(),
+                    size,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: path.map(PathBuf::from),
+                    state: MediaState::Idle,
+                    view_once: false,
+                },
+                seconds,
+                gif: false,
+                note: false,
+            };
+        let mut stored = video(Some(42), 4096, Some("/clip.mp4"), "Old");
+        assert!(stored.apply_caption_edit(&video(None, 0, None, "New")));
+        assert_eq!(stored, video(Some(42), 4096, Some("/clip.mp4"), "New"));
+
+        let text = |text: &str| Content::Text {
+            text: text.into(),
+            preview: None,
+        };
+        let mut stored = text("Old");
+        assert!(!stored.apply_caption_edit(&text("New")));
+        assert_eq!(stored, text("Old"));
+
+        let mut stored = document("report.pdf", 2048, None, "Old");
+        assert!(!stored.apply_caption_edit(&text("New")));
+        assert_eq!(stored, document("report.pdf", 2048, None, "Old"));
     }
 
     #[test]
@@ -4703,6 +5797,56 @@ mod tests {
         assert_eq!(draft.validated().unwrap().selectable(), 12);
         draft.question = "🍕".repeat(256);
         assert!(draft.validated().is_err());
+    }
+
+    /// Each reason a draft is refused is said in the interface's language as
+    /// its own message, and is named again from the text the worker sends
+    /// back. The expectations are the language's own lookups, so they hold
+    /// once a catalog translates the reasons.
+    #[test]
+    fn poll_refusals_are_said_in_the_interface_language() {
+        use crate::i18n::Locale;
+        let draft = |question: &str, options: &[&str]| PollDraft {
+            question: question.into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            multiple: false,
+        };
+        for (draft, refusal, written) in [
+            (
+                draft("", &["Here", "There"]),
+                PollRefusal::Question,
+                "Enter a question of up to 255 characters.",
+            ),
+            (
+                draft("Where?", &["Here"]),
+                PollRefusal::Answers,
+                "Add 2–12 answers, each with 1–100 characters.",
+            ),
+            (
+                draft("Where?", &["", "There"]),
+                PollRefusal::Answers,
+                "Add 2–12 answers, each with 1–100 characters.",
+            ),
+            (
+                draft("Where?", &["Here", "Here"]),
+                PollRefusal::SameAnswers,
+                "Each answer must be different.",
+            ),
+        ] {
+            assert_eq!(draft.validated().unwrap_err(), refusal);
+            // The worker sends the English text back.
+            assert_eq!(refusal.to_string(), written);
+            let said = crate::i18n::gettext(Locale::Spanish, written);
+            assert_eq!(refusal.said(Locale::Spanish), said, "{refusal:?}");
+            assert_eq!(
+                PollRefusal::of_text(Locale::Spanish, written).as_deref(),
+                Some(said.as_ref())
+            );
+        }
+        assert_eq!(
+            PollRefusal::of_text(Locale::Spanish, "WhatsApp's words"),
+            None
+        );
     }
 
     /// Builds synthetic attachment metadata for media-state and album regression tests.
@@ -4868,6 +6012,104 @@ mod tests {
         assert_eq!(text.full_summary_in(Locale::Spanish), "Location: home");
     }
 
+    /// Each kind the worker files for a message this device could not open is
+    /// asked for as its own message, so a catalog can say it, and a summary
+    /// says the kind with its label. A word a later build files is shown as
+    /// it is.
+    #[test]
+    fn unsupported_kinds_are_asked_for_in_the_interface_language() {
+        use crate::i18n::Locale;
+        for what in [
+            "group invite",
+            "event",
+            "product",
+            "payment",
+            "call",
+            "message",
+        ] {
+            assert_eq!(
+                unsupported_kind(Locale::Spanish, what),
+                crate::i18n::pgettext(Locale::Spanish, "unsupported message", what),
+                "{what}"
+            );
+        }
+        for sentence in [
+            "Waiting for this message. Open WhatsApp on your phone",
+            "edited message",
+        ] {
+            assert_eq!(
+                unsupported_kind(Locale::Spanish, sentence),
+                crate::i18n::gettext(Locale::Spanish, sentence),
+                "{sentence}"
+            );
+        }
+        let later = "a later build's word";
+        assert_eq!(unsupported_kind(Locale::Spanish, later), later);
+        let placeholder = Content::Unsupported {
+            what: "group invite".into(),
+        };
+        let said = format!(
+            "{} ({})",
+            crate::i18n::gettext(Locale::Spanish, "Unsupported message"),
+            unsupported_kind(Locale::Spanish, "group invite")
+        );
+        assert_eq!(placeholder.summary_in(Locale::Spanish), said);
+    }
+
+    /// A stored preview or quote of an unsupported message says the kind in
+    /// the interface's language too, as the message does; a kind of a later
+    /// build and a text that only reads like the label stay as they are.
+    #[test]
+    fn a_stored_unsupported_summary_says_its_kind_in_the_interface_language() {
+        use crate::i18n::Locale;
+        let label = crate::i18n::gettext(Locale::Spanish, "Unsupported message");
+        assert_eq!(
+            localized_summary(Locale::Spanish, "Unsupported message (group invite)"),
+            format!(
+                "{label} ({})",
+                unsupported_kind(Locale::Spanish, "group invite")
+            )
+        );
+        assert_eq!(
+            localized_summary(
+                Locale::Spanish,
+                "Unsupported message (Waiting for this message. Open WhatsApp on your phone)"
+            ),
+            format!(
+                "{label} ({})",
+                unsupported_kind(
+                    Locale::Spanish,
+                    "Waiting for this message. Open WhatsApp on your phone"
+                )
+            )
+        );
+        assert_eq!(
+            localized_summary(
+                Locale::Spanish,
+                "Unsupported message (a later build's word)"
+            ),
+            format!("{label} (a later build's word)")
+        );
+        assert_eq!(
+            localized_summary(Locale::Spanish, "Unsupported message"),
+            label
+        );
+        // A text message that reads like the label is the sender's words.
+        let words = LastMessage {
+            from_me: false,
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            summary: "Unsupported message: please call".into(),
+            full: "Unsupported message: please call".into(),
+            labelled: false,
+            status: Delivery::Sent,
+        };
+        assert_eq!(
+            words.full_in(Locale::Spanish),
+            "Unsupported message: please call"
+        );
+    }
+
     #[test]
     fn stored_summaries_translate_only_their_labels() {
         use crate::i18n::Locale;
@@ -4896,9 +6138,8 @@ mod tests {
             labelled,
             status: Delivery::Read,
         };
-        assert_eq!(last(true).summary_in(Locale::Spanish), "Foto: look");
         assert_eq!(last(true).full_in(Locale::Spanish), "Foto: look\nagain");
-        assert_eq!(last(false).summary_in(Locale::Spanish), "Photo: look");
+        assert_eq!(last(false).full_in(Locale::Spanish), "Photo: look\nagain");
     }
 
     /// Every label has its own literal `gettext` call, so xgettext extracts
@@ -4950,6 +6191,7 @@ mod tests {
             full_name: Some("Ada".into()),
             first_name: None,
             push_name: Some("ada l".into()),
+            saved: true,
         };
         assert_eq!(saved.label().as_deref(), Some("Ada"));
         let stranger = Contact {
@@ -4957,6 +6199,7 @@ mod tests {
             full_name: None,
             first_name: None,
             push_name: Some("Bob".into()),
+            saved: false,
         };
         assert_eq!(stranger.label().as_deref(), Some("~Bob"));
         assert_eq!(Contact::default().label(), None);
@@ -5305,7 +6548,7 @@ mod tests {
         };
         assert_eq!(vo_audio.summary(), "View once audio");
 
-        let items = MediaItem::of_content("m1", 100, &vo_photo, None, |_| true);
+        let items = MediaItem::of_content("m1", 100, &vo_photo, None, |_| true, "", None);
         assert_eq!(items.len(), 1);
         assert!(items[0].view_once);
     }

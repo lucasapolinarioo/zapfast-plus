@@ -1,5 +1,5 @@
 //! Deliberate Tab navigation for the main chat view. Message text and chat rows
-//! remain pointer/accessibility targets; phone links join the primary cycle, and
+//! remain pointer/accessibility targets; phone links and mentions join the primary cycle, and
 //! the message list as a whole is one stop.
 
 use egui::{Context, FocusDirection, Id, Response};
@@ -17,7 +17,7 @@ pub enum Stop {
     ReviewAdd,
     ReviewEdit,
     ReviewClose,
-    PhoneLink(u32),
+    MessageLink(u32),
     /// The chat header's Search, then the search pane's controls in reading
     /// order. The arrows walk its results from the field.
     ChatSearch,
@@ -37,8 +37,9 @@ pub enum Stop {
     /// list is hidden, and keeps Hide the chat list's place in the order.
     Chats,
     Calls,
-    Status,
+    Updates,
     Communities,
+    AllUnread,
     Starred,
     Archived,
     Locked,
@@ -80,7 +81,7 @@ struct Order {
 }
 
 fn order_id() -> Id {
-    Id::new("main-chat-tab-order")
+    Id::unique("main-chat-tab-order")
 }
 
 /// Attach a semantic position to an enabled main-view control. Using the real
@@ -107,21 +108,21 @@ impl TabStop for Response {
     }
 }
 
-/// Register each phone link in draw order so Tab can reach every link,
+/// Register each inline link in draw order so Tab can reach every link,
 /// including multiple wrapped hit regions in a conversation.
-pub(crate) fn phone_link(response: Response) -> Response {
+pub(crate) fn message_link(response: Response) -> Response {
     let index = response.ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Order>(order_id())
             .controls
             .iter()
             .filter_map(|(stop, _)| match stop {
-                Stop::PhoneLink(index) => Some(*index),
+                Stop::MessageLink(index) => Some(*index),
                 _ => None,
             })
             .max()
             .map_or(0, |index| index.saturating_add(1))
     });
-    response.tab_stop(Stop::PhoneLink(index))
+    response.tab_stop(Stop::MessageLink(index))
 }
 
 /// The widget last registered for `stop`, such as an icon button without
@@ -158,7 +159,7 @@ pub(crate) fn named_button(ctx: &Context, tooltip: &str) -> Option<Id> {
 
 #[cfg(any(test, feature = "demo"))]
 fn buttons_id() -> Id {
-    Id::new("demo-icon-buttons")
+    Id::unique("demo-icon-buttons")
 }
 
 /// Intercept Tab before any widgets are registered. Merely consuming the key
@@ -283,7 +284,7 @@ mod tests {
     #[test]
     fn navigation_wraps_and_skips_missing_controls_in_both_directions() {
         let controls = [Stop::Composer, Stop::Send, Stop::Search]
-            .map(|stop| (stop, Id::new(format!("{stop:?}"))));
+            .map(|stop| (stop, Id::unique(format!("{stop:?}"))));
         for (from, steps, expected) in [
             (Some(Stop::Composer), 1, 1),
             (Some(Stop::Search), 1, 0),

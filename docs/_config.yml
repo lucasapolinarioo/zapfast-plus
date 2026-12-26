@@ -1,7 +1,7 @@
-title: ZapFast
+title: ZapFast Plus
 zapfast_version: "0.27.3"
 release_asset_prefix: zapfast
-release_app_name: ZapFast
+release_app_name: ZapFast Plus
 description: A fast, lightweight WhatsApp app for Linux, macOS, and Windows.
 lang: en-US
 timezone: Europe/Berlin
@@ -50,32 +50,39 @@ defaults:
 jekyll_vitepress:
   versions:
     next: true
+    # The installer always comes from main, so a fix to it reaches people
+    # without a new release.
+    overlay:
+      - install
   seo:
     page_type: TechArticle
     image:
       path: /screenshot.png
-      alt: ZapFast showing a chat with a photo, a voice message, a quoted reply, and a link preview
+      alt: ZapFast Plus showing a chat with a photo, a voice message, a quoted reply, and a link preview
     publisher:
       type: Person
-      name: Carmine Paolino
-      url: https://paolino.me
+      name: Lucas Apolinário
+      url: https://github.com/lucasapolinarioo
       same_as:
-        - https://github.com/crmne/zapfast
+        - https://github.com/lucasapolinarioo/zapfast-plus
   llms:
-    title: ZapFast
+    title: ZapFast Plus
     description: >-
-      Documentation for ZapFast, a native WhatsApp client for chats, voice
+      Documentation for ZapFast Plus, a native WhatsApp client for chats, voice
       messages, attachments, and notifications on Linux, macOS, and Windows.
     full: true
     details: >-
       Covers installation, phone linking, everyday use, settings, and the
       WhatsApp connection. Source is on
-      [GitHub](https://github.com/crmne/zapfast).
+      [GitHub](https://github.com/lucasapolinarioo/zapfast-plus).
+  nav_cta:
+    text: Get started
+    url: /getting-started/
   branding:
-    site_title: ZapFast
+    site_title: ZapFast Plus
     logo:
       default: /assets/images/logo.svg
-      alt: ZapFast
+      alt: ZapFast Plus
   syntax:
     light_theme: github
     dark_theme: github.dark
@@ -96,16 +103,16 @@ jekyll_vitepress:
     format: "%Y-%m-%d %H:%M"
   edit_link:
     enabled: true
-    pattern: "https://github.com/crmne/zapfast/edit/main/docs/:path"
+    pattern: "https://github.com/lucasapolinarioo/zapfast-plus/edit/main/docs/:path"
     text: Edit this page on GitHub
   github_star:
     enabled: true
-    repository: crmne/zapfast
+    repository: lucasapolinarioo/zapfast-plus
     text: Star
     show_count: true
   github_sponsor:
-    enabled: true
-    user: crmne
+    enabled: false
+    user: lucasapolinarioo
     text: Sponsor
 
 plugins:

@@ -13,7 +13,7 @@ const TILE: f32 = 56.0;
 
 /// Keep each chat and account's file selection independent.
 fn selection_key(app: &App) -> egui::Id {
-    egui::Id::new(("attachment-review", &app.account().id, &app.open_chat))
+    egui::Id::unique(("attachment-review", &app.account().id, &app.open_chat))
 }
 
 /// Resolve the selected attachment by identity after additions and removals.
@@ -49,6 +49,12 @@ fn editable(item: &Pending) -> bool {
 /// and lossless document sending.
 fn is_media_file(path: &std::path::Path) -> bool {
     Pending::is_picture_file(path) || crate::backend::status_publisher::is_video_path(path)
+}
+
+#[derive(Clone)]
+struct CachedFilePreview {
+    image: std::sync::Arc<egui::ColorImage>,
+    texture: egui::TextureHandle,
 }
 
 /// Reuses one bounded preview texture for a pasted picture or staged photo file,
@@ -88,25 +94,39 @@ fn image(ui: &egui::Ui, staged: &mut Staged) -> Option<egui::Image<'static>> {
             Some(egui::Image::from_texture(handle))
         }
         Pending::File(path) if Pending::is_picture_file(path) => {
+            let key = egui::Id::unique(("pending-file-preview", staged.id));
             if let Some(preview) = &staged.preview {
-                let key = egui::Id::new(("pending-file-preview", staged.id));
                 let handle = ui
                     .ctx()
-                    .data(|data| data.get_temp::<egui::TextureHandle>(key))
+                    .data(|data| data.get_temp::<CachedFilePreview>(key))
+                    .filter(|cached| std::sync::Arc::ptr_eq(&cached.image, preview))
+                    .map(|cached| cached.texture)
                     .unwrap_or_else(|| {
-                        let tex = ui.ctx().load_texture(
+                        let texture = ui.ctx().load_texture(
                             format!("pending-file-preview-{}", staged.id),
                             std::sync::Arc::clone(preview),
                             egui::TextureOptions::LINEAR,
                         );
-                        ui.ctx().data_mut(|data| data.insert_temp(key, tex.clone()));
-                        tex
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                key,
+                                CachedFilePreview {
+                                    image: std::sync::Arc::clone(preview),
+                                    texture: texture.clone(),
+                                },
+                            )
+                        });
+                        texture
                     });
                 Some(egui::Image::from_texture(&handle))
-            } else if cfg!(test) {
-                Some(widgets::file_image(ui, path))
             } else {
-                None
+                ui.ctx()
+                    .data_mut(|data| data.remove::<CachedFilePreview>(key));
+                if cfg!(test) {
+                    Some(widgets::file_image(ui, path))
+                } else {
+                    None
+                }
             }
         }
         _ => None,
@@ -179,7 +199,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                                         let button = add_tile(ui, &palette);
                                         button.widget_info(|| {
                                             egui::WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
+                                                egui::Role::Button,
                                                 true,
                                                 crate::i18n::gettext(locale, "Add attachments"),
                                             )
@@ -202,7 +222,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                     palette.accent,
                     palette.accent_hover,
                     palette.on_accent,
-                    "Send",
+                    crate::i18n::gettext(app.locale, "Send").as_ref(),
                 )
                 .tab_stop(Stop::Send)
                 .clicked();
@@ -271,9 +291,7 @@ fn tile(
             crate::i18n::gettext(locale, "Attachment {}").replace("{}", &(index + 1).to_string())
         )
     };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label)
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
     if !ui.is_rect_visible(rect) {
         return (false, false);
     }
@@ -313,11 +331,15 @@ fn tile(
     if response.hovered() || response.has_focus() || selected {
         let close = Rect::from_min_size(rect.right_top() + vec2(-20.0, 0.0), Vec2::splat(20.0));
         let close_response = ui
-            .interact(close, ui.id().with(("unstage", item.id)), Sense::click())
+            .interact(
+                close,
+                ui.scope_id().with(("unstage", item.id)),
+                Sense::click(),
+            )
             .tab_stop(Stop::ReviewRemove(index));
         close_response.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
+                egui::Role::Button,
                 true,
                 crate::i18n::gettext(locale, "Remove attachment"),
             )
@@ -558,7 +580,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             );
 
             let fit = if let Some(ref frame) = active_frame {
-                let fsize = frame.size_vec2();
+                let fsize = frame.resolution_vec2();
                 let scale = (media_rect.width() / fsize.x.max(1.0))
                     .min(media_rect.height() / fsize.y.max(1.0));
                 let fit = Rect::from_center_size(media_rect.center(), fsize * scale);
@@ -570,7 +592,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 );
                 fit
             } else if let Some(ref tex) = poster {
-                let fsize = tex.size_vec2();
+                let fsize = tex.resolution_vec2();
                 let scale = (media_rect.width() / fsize.x.max(1.0))
                     .min(media_rect.height() / fsize.y.max(1.0));
                 let fit = Rect::from_center_size(media_rect.center(), fsize * scale);
@@ -597,7 +619,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let hit = ui
                 .interact(
                     click_rect,
-                    ui.id().with(("pending-video-hit", target)),
+                    ui.scope_id().with(("pending-video-hit", target)),
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -643,7 +665,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         locale,
                         accent: palette.accent,
                         expanded: true,
-                        show_window_button: false,
+                        window: false,
                     },
                     &video_key,
                     vpath,
@@ -689,10 +711,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else if matches!(item.item, Pending::Picture { .. })
             || matches!(&item.item, Pending::File(path) if Pending::is_picture_file(path))
         {
-            ui.put(
-                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-                egui::Spinner::new(),
-            );
+            theme::paint_spinner(ui, rect, 24.0, palette.secondary);
         } else {
             let mut body = ui.new_child(
                 egui::UiBuilder::new()
@@ -755,7 +774,7 @@ struct VideoPosterState {
 }
 
 fn video_poster(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
-    let key = egui::Id::new("attachment-review-video-poster");
+    let key = egui::Id::unique("attachment-review-video-poster");
     let mut state = ctx.data(|data| data.get_temp::<VideoPosterState>(key));
     if let Some(ref mut current) = state
         && current.path == path
@@ -819,7 +838,7 @@ struct FileSize {
 }
 
 fn file_size(ctx: &egui::Context, path: &std::path::Path) -> Option<u64> {
-    let key = egui::Id::new("attachment-review-file-size");
+    let key = egui::Id::unique("attachment-review-file-size");
     let current = ctx.data(|data| data.get_temp::<FileSize>(key));
     if let Some(current) = current.filter(|current| current.path == path) {
         return current.size.get().copied().flatten();
@@ -864,5 +883,64 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(loaded, "bounded file preview should produce a texture");
+    }
+
+    #[test]
+    fn staged_file_preview_refreshes_texture_when_preview_changes_for_same_id() {
+        let ctx = egui::Context::default();
+        let mut staged = Staged {
+            id: 99,
+            item: Pending::File(std::path::PathBuf::from("/tmp/edited-photo.jpg")),
+            preview: Some(std::sync::Arc::new(egui::ColorImage::filled(
+                [64, 48],
+                egui::Color32::RED,
+            ))),
+        };
+
+        let render = |staged: &mut Staged| {
+            let mut resolved = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let img = image(ui, staged).expect("preview image");
+                let poll = img
+                    .load_for_size(ui.ctx(), Vec2::splat(64.0))
+                    .expect("texture ready");
+                if let egui::load::TexturePoll::Ready { texture } = poll {
+                    resolved = Some(texture);
+                }
+            });
+            let set_ids: Vec<_> = output.textures_delta.set.keys().copied().collect();
+            output.textures_delta.clear();
+            (resolved.expect("sized texture"), set_ids)
+        };
+
+        let (first, _) = render(&mut staged);
+        assert_eq!(first.size, vec2(64.0, 48.0));
+
+        let (cached, _) = render(&mut staged);
+        assert_eq!(cached.id, first.id);
+
+        staged.preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [32, 16],
+            egui::Color32::GREEN,
+        )));
+        let (refreshed, set_ids) = render(&mut staged);
+        assert_ne!(refreshed.id, first.id);
+        assert_eq!(refreshed.size, vec2(32.0, 16.0));
+        assert!(set_ids.contains(&refreshed.id));
+
+        staged.preview = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = image(ui, &mut staged);
+        });
+        output.textures_delta.clear();
+
+        staged.preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [20, 20],
+            egui::Color32::BLUE,
+        )));
+        let (after_clear, set_ids) = render(&mut staged);
+        assert_ne!(after_clear.id, refreshed.id);
+        assert_eq!(after_clear.size, vec2(20.0, 20.0));
+        assert!(set_ids.contains(&after_clear.id));
     }
 }
