@@ -3,6 +3,7 @@
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, Vec2, pos2, vec2,
 };
+use fastframe_scroll::autoscroll;
 
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext};
@@ -215,10 +216,11 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("communities-list")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "communities-list",
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        |ui| {
             // Rows touch, as the chat list's do.
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut stop_index: u16 = 0;
@@ -236,7 +238,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                 }
                 community_rows(app, ui, community, &needle, &mut stop_index);
             }
-        });
+        },
+    );
 }
 
 fn next_stop(counter: &mut u16, make: fn(u16) -> Stop) -> Stop {
@@ -725,10 +728,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut overview_stop: u16 = 0;
 
-    egui::ScrollArea::vertical()
-        .id_salt(("community-overview", &community.id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        ("community-overview", &community.id),
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        |ui| {
             Frame::new()
                 .inner_margin(Margin::same(PAD as i8))
                 .show(ui, |ui| {
@@ -839,7 +843,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 });
-        });
+        },
+    );
 }
 
 /// The room between the overview's parts.
@@ -981,10 +986,11 @@ pub fn switcher_popup(
 
     widgets::menu_separator(ui, &palette);
 
-    egui::ScrollArea::vertical()
-        .id_salt(("community-switcher", &community.id))
-        .max_height(320.0)
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        ("community-switcher", &community.id),
+        egui::ScrollArea::vertical().max_height(320.0),
+        |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for sg in &visible {
                 let is_active = sg.id == active_chat_id;
@@ -1121,7 +1127,8 @@ pub fn switcher_popup(
                     ui.close();
                 }
             }
-        });
+        },
+    );
 
     widgets::menu_separator(ui, &palette);
     if widgets::menu_item(

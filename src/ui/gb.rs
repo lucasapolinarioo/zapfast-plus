@@ -3,6 +3,7 @@
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, Vec2, pos2, vec2,
 };
+use fastframe_scroll::autoscroll;
 
 use crate::app::App;
 use crate::emoji::EmojiStyle;
@@ -2137,9 +2138,11 @@ pub fn show_dialog(app: &mut App, ui: &mut egui::Ui, dialog: &Dialog) -> bool {
                 palette.secondary,
             );
             let mut copy = text.clone();
-            egui::ScrollArea::vertical()
-                .max_height(260.0)
-                .show(ui, |ui| {
+            autoscroll::show(
+                ui,
+                "transcript-text",
+                egui::ScrollArea::vertical().max_height(260.0),
+                |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut copy)
                             .desired_width(f32::INFINITY)
@@ -2147,7 +2150,8 @@ pub fn show_dialog(app: &mut App, ui: &mut egui::Ui, dialog: &Dialog) -> bool {
                             .font(theme::regular(13.5))
                             .text_color(palette.text),
                     );
-                });
+                },
+            );
             ui.horizontal(|ui| {
                 if theme::pill_button(ui, &palette, &gettext(app.locale, "Copy all"), true)
                     .clicked()
@@ -2326,11 +2330,13 @@ fn status_audience_controls(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(6, 4))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("gb-status-audience-list")
-                    .max_height(130.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                autoscroll::show(
+                    ui,
+                    "gb-status-audience-list",
+                    egui::ScrollArea::vertical()
+                        .max_height(130.0)
+                        .auto_shrink([false, false]),
+                    |ui| {
                         if candidates.is_empty() {
                             theme::text(
                                 ui,
@@ -2353,7 +2359,8 @@ fn status_audience_controls(
                                 }
                             }
                         }
-                    });
+                    },
+                );
             });
     }
 }
@@ -2655,10 +2662,11 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                 .and_then(|idx| flat.get(idx))
                 .and_then(|(s_idx, _, _)| sender_order.get(*s_idx))
                 .cloned();
-            let _output = egui::ScrollArea::vertical()
-                .id_salt("gb-status-contacts-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |scroll_ui| {
+            let _output = autoscroll::show(
+                ui,
+                "gb-status-contacts-scroll",
+                egui::ScrollArea::vertical().auto_shrink([false, false]),
+                |scroll_ui| {
                     let mut rows = Frame::NONE
                         .inner_margin(Margin::symmetric(14, 0))
                         .begin(scroll_ui);
@@ -2772,7 +2780,8 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                         ui.add_space(2.0);
                     }
                     rows.end(scroll_ui);
-                });
+                },
+            );
             #[cfg(test)]
             ui.ctx().data_mut(|data| {
                 data.insert_temp(egui::Id::unique("status-scroll-rect"), _output.inner_rect)
@@ -3483,11 +3492,13 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                             Color32::from_white_alpha(160),
                                         );
                                     } else {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt(("gb-status-viewers-scroll", &entry.id))
-                                            .max_height((drawer_h - 68.0).max(60.0))
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
+                                        autoscroll::show(
+                                            ui,
+                                            ("gb-status-viewers-scroll", &entry.id),
+                                            egui::ScrollArea::vertical()
+                                                .max_height((drawer_h - 68.0).max(60.0))
+                                                .auto_shrink([false, false]),
+                                            |ui| {
                                                 for viewer in &entry.viewers {
                                                     let v_name =
                                                         viewer.name.clone().unwrap_or_else(|| {
@@ -3530,7 +3541,8 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                                                     });
                                                     ui.add_space(4.0);
                                                 }
-                                            });
+                                            },
+                                        );
                                     }
                                 });
                         }
@@ -3915,10 +3927,11 @@ fn show_call_blocker_dialog(app: &mut App, ui: &mut egui::Ui) {
             palette.dim,
         );
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("gb-blocked-callers-list")
-            .max_height(130.0)
-            .show(ui, |ui| {
+        autoscroll::show(
+            ui,
+            "gb-blocked-callers-list",
+            egui::ScrollArea::vertical().max_height(130.0),
+            |ui| {
                 for (jid, action) in &blocked {
                     let label = app
                         .chat(jid)
@@ -3952,7 +3965,8 @@ fn show_call_blocker_dialog(app: &mut App, ui: &mut egui::Ui) {
                         });
                     });
                 }
-            });
+            },
+        );
     }
 
     ui.add_space(6.0);
@@ -3978,10 +3992,11 @@ fn show_call_blocker_dialog(app: &mut App, ui: &mut egui::Ui) {
         .filter(|(_, name)| needle.is_empty() || name.to_lowercase().contains(&needle))
         .collect();
 
-    egui::ScrollArea::vertical()
-        .id_salt("gb-call-blocker-contacts")
-        .max_height(180.0)
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "gb-call-blocker-contacts",
+        egui::ScrollArea::vertical().max_height(180.0),
+        |ui| {
             for (jid, name) in &contacts {
                 let current = app.settings.gb.blocked_callers.get(jid).copied();
                 let current_lbl = match current {
@@ -4017,7 +4032,8 @@ fn show_call_blocker_dialog(app: &mut App, ui: &mut egui::Ui) {
                     });
                 });
             }
-        });
+        },
+    );
 
     ui.add_space(6.0);
     if theme::soft_button(ui, &palette, None, &gettext(locale, "Close"), false).clicked() {
@@ -4663,10 +4679,11 @@ fn show_downloads_dialog(app: &mut App, ui: &mut egui::Ui) {
             palette.dim,
         );
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("gb-active-downloads")
-            .max_height(220.0)
-            .show(ui, |ui| {
+        autoscroll::show(
+            ui,
+            "gb-active-downloads",
+            egui::ScrollArea::vertical().max_height(220.0),
+            |ui| {
                 for item in &downloads {
                     let size_lbl = format_download_bytes(item.size);
                     let status_lbl = if item.queued {
@@ -4716,7 +4733,8 @@ fn show_downloads_dialog(app: &mut App, ui: &mut egui::Ui) {
                         });
                     ui.add_space(4.0);
                 }
-            });
+            },
+        );
     }
 
     ui.add_space(6.0);
@@ -4774,9 +4792,11 @@ fn show_broadcast_dialog(app: &mut App, ui: &mut egui::Ui) {
         .map(|c| (c.id.clone(), app.chat_title(c)))
         .filter(|(_, name)| needle.is_empty() || name.to_lowercase().contains(&needle))
         .collect();
-    egui::ScrollArea::vertical()
-        .max_height(200.0)
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "broadcast-targets",
+        egui::ScrollArea::vertical().max_height(200.0),
+        |ui| {
             for (id, name) in &chats {
                 let mut checked = app.gb.draft_broadcast_targets.contains(id);
                 if ui.checkbox(&mut checked, name).changed() {
@@ -4787,7 +4807,8 @@ fn show_broadcast_dialog(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
-        });
+        },
+    );
     ui.add(
         egui::TextEdit::multiline(&mut app.gb.draft_broadcast_text)
             .hint_text(gettext(app.locale, "Type the message to broadcast…").as_ref())
@@ -4944,9 +4965,11 @@ fn show_chat_wallpaper_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         theme::medium(12.5),
         palette.secondary,
     );
-    egui::ScrollArea::vertical()
-        .max_height(210.0)
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "wallpaper-colors",
+        egui::ScrollArea::vertical().max_height(210.0),
+        |ui| {
             ui.horizontal_wrapped(|ui| {
                 for &color in WallpaperColor::choices(palette.dark) {
                     let c32 = color.color32(&palette);
@@ -4976,7 +4999,8 @@ fn show_chat_wallpaper_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                     }
                 }
             });
-        });
+        },
+    );
     ui.add_space(4.0);
     if theme::soft_button(ui, &palette, None, &gettext(app.locale, "Close"), false).clicked() {
         app.dialog = None;

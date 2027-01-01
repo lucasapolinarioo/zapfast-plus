@@ -764,6 +764,8 @@ pub struct App {
     pub(crate) scrolling: fastframe_scroll::Scrolling,
     /// Keeps a scroll gesture with the pane it began over.
     pub scroll_route: ScrollRoute,
+    /// Middle-click scrolling of the list it started in.
+    pub autoscroll: fastframe_scroll::autoscroll::Autoscroll,
 
     pub page: Page,
     pub dialog: Option<Dialog>,
@@ -1819,6 +1821,7 @@ impl App {
             picture_texture: None,
             scrolling: fastframe_scroll::Scrolling::default(),
             scroll_route: ScrollRoute::default(),
+            autoscroll: fastframe_scroll::autoscroll::Autoscroll::default(),
             page: Page::Chats,
             dialog: None,
             nav_history: History::default(),
@@ -13415,6 +13418,9 @@ impl App {
 
     /// Processes app state shared by windowed and headless modes.
     pub fn background_frame(&mut self, ctx: &egui::Context) {
+        if self.autoscroll.cancel_if_unfocused(ctx) {
+            self.scrolling.stop();
+        }
         // Events are drained before frame_ui observes focus. Losing focus in
         // this frame must take effect before an incoming chat update can read it.
         if self.window_hidden || ctx.input(|input| input.viewport().focused) == Some(false) {
@@ -14759,17 +14765,30 @@ impl App {
         }
         self.window_focused = focused;
         self.report_presence();
+        let autoscroll_on =
+            !locked && fastframe_scroll::autoscroll::enabled(self.settings.middle_click_autoscroll);
+        self.autoscroll.begin(ctx, autoscroll_on);
         if locked {
             // Files dropped or pasted on the lock screen go nowhere.
             self.dropping = false;
         } else {
-            self.scrolling.apply(ctx);
+            // While a middle click scrolls a list, the wheel and the touchpad
+            // leave the lists alone.
+            if self.autoscroll.active() {
+                self.scrolling.stop();
+                ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+            } else {
+                self.scrolling.apply(ctx);
+            }
             self.route_scroll(ctx);
             Self::paste_shift_insert(ctx);
             self.take_drops_and_pastes(ctx);
         }
         crate::ui::show(self, ui);
         self.apply_actions(ctx);
+        if self.autoscroll.finish(ctx, autoscroll_on) {
+            self.scrolling.stop();
+        }
         // After the view and its actions, so a change this frame starts the
         // pause from now. Nobody types behind the lock screen.
         if !locked && let Some(wait) = self.watch_link_preview(ctx.input(|input| input.time)) {

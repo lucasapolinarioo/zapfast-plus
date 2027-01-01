@@ -20631,6 +20631,325 @@ mod tests {
         );
     }
 
+    /// A middle press on a message's text, held while the pointer moves up,
+    /// autoscrolls the message list away from the newest message, which it
+    /// otherwise sticks to, and selects nothing. Releasing it stops.
+    #[test]
+    fn a_held_middle_press_on_a_message_autoscrolls_up_without_selecting() {
+        let mut app = app();
+        // Off by default on Linux, where a middle click usually pastes.
+        assert!(!app.settings.middle_click_autoscroll);
+        app.settings.middle_click_autoscroll = true;
+        let on = fastframe_scroll::autoscroll::enabled(true);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let chat = sample_ids()[0].to_owned();
+        let view = app
+            .selection_view
+            .lock()
+            .expect("the view rect")
+            .expect("the conversation was drawn");
+        let body = app.conversations[&chat]
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let key = crate::ui::conversation::bubble_id(&chat, &message.id).with("body");
+                ctx.data(|data| data.get_temp::<egui::Rect>(key))
+            })
+            .rfind(|rect| view.shrink(60.0).contains(rect.center()))
+            .expect("a message's text in the middle of the list");
+        let (start, _) = scroll_metrics(&ctx, &chat);
+        assert!(app.at_bottom, "the chat opens at its newest message");
+        let press = body.center();
+        let middle = |pressed| egui::Event::PointerButton {
+            pos: press,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(press), middle(true)],
+        );
+        assert_eq!(app.autoscroll.active(), on, "the press on text arms");
+        let above = press - egui::vec2(0.0, 80.0);
+        for _ in 0..30 {
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(above)]);
+        }
+        let (scrolled, _) = scroll_metrics(&ctx, &chat);
+        assert!(app.sweep.is_none(), "no sweep over messages");
+        assert!(!text_selected(&ctx), "no text selection");
+        if !on {
+            assert_eq!(scrolled, start);
+            return;
+        }
+        assert!(
+            scrolled < start - 50.0,
+            "the list moved up from {start}, to {scrolled}"
+        );
+        assert!(!app.scroll_to_bottom, "the newest message lets go");
+        frame_with(&mut app, &ctx, vec![middle(false)]);
+        assert!(!app.autoscroll.active(), "releasing ends it");
+        let (stopped, _) = scroll_metrics(&ctx, &chat);
+        for _ in 0..5 {
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(above)]);
+        }
+        assert_eq!(scroll_metrics(&ctx, &chat).0, stopped);
+    }
+
+    /// After a plain middle click, the click that stops autoscroll does not
+    /// open the chat under the pointer, and the Escape that stops it does
+    /// not close the chat behind the list. Afterwards both work as usual.
+    #[test]
+    fn the_click_or_escape_that_stops_autoscroll_does_nothing_else() {
+        let mut app = app();
+        app.settings.middle_click_autoscroll = true;
+        let on = fastframe_scroll::autoscroll::enabled(true);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let chat = app.open_chat.clone().expect("the demo opens a chat");
+        let view = app
+            .selection_view
+            .lock()
+            .expect("the view rect")
+            .expect("the conversation was drawn");
+        let message = app.conversations[&chat]
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let key = crate::ui::conversation::bubble_id(&chat, &message.id).with("body");
+                ctx.data(|data| data.get_temp::<egui::Rect>(key))
+            })
+            .rfind(|rect| view.shrink(60.0).contains(rect.center()))
+            .expect("a message's text in the middle of the list")
+            .center();
+        let other = sample_ids()
+            .into_iter()
+            .filter(|id| *id != chat)
+            .find_map(|id| {
+                ctx.data(|data| data.get_temp::<egui::Rect>(crate::ui::chats::chat_row_id(id)))
+                    .filter(|row| row.bottom() < 700.0)
+                    .map(|row| (id.to_owned(), row.center()))
+            });
+        let (other, row) = other.expect("another chat's row on screen");
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let toggle = |app: &mut App| {
+            frame_with(
+                app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(message),
+                    button(message, egui::PointerButton::Middle, true),
+                ],
+            );
+            frame_with(
+                app,
+                &ctx,
+                vec![button(message, egui::PointerButton::Middle, false)],
+            );
+        };
+        let click = |app: &mut App| {
+            frame_with(
+                app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(row),
+                    button(row, egui::PointerButton::Primary, true),
+                ],
+            );
+            frame_with(
+                app,
+                &ctx,
+                vec![button(row, egui::PointerButton::Primary, false)],
+            );
+            render(app, &ctx);
+        };
+        let escape = |app: &mut App| {
+            let event = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_with(app, &ctx, vec![event(true)]);
+            frame_with(app, &ctx, vec![event(false)]);
+            render(app, &ctx);
+        };
+        if on {
+            toggle(&mut app);
+            assert!(app.autoscroll.active(), "a middle click on a message arms");
+            click(&mut app);
+            assert!(!app.autoscroll.active(), "a click stops autoscroll");
+            assert_eq!(
+                app.open_chat.as_deref(),
+                Some(chat.as_str()),
+                "and opens nothing"
+            );
+            toggle(&mut app);
+            assert!(app.autoscroll.active());
+            escape(&mut app);
+            assert!(!app.autoscroll.active(), "Escape stops autoscroll");
+            assert_eq!(
+                app.open_chat.as_deref(),
+                Some(chat.as_str()),
+                "and leaves the chat open"
+            );
+        }
+        click(&mut app);
+        assert_eq!(
+            app.open_chat.as_deref(),
+            Some(other.as_str()),
+            "a click opens a chat"
+        );
+        escape(&mut app);
+        assert_eq!(app.open_chat, None, "and Escape closes it");
+    }
+
+    /// A middle click also scrolls the chat list and a dialog, here Message
+    /// info, once each is taller than its window.
+    #[test]
+    fn a_middle_click_autoscrolls_the_chat_list_and_message_info() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.pos)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        fn frame(
+            app: &mut App,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 460.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                app.background_frame(&ctx);
+                app.frame_ui(ui);
+            });
+            output.textures_delta.clear();
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                texts(&clipped.shape, &mut found);
+            }
+            found
+        }
+        /// Middle-clicks at `press`, then rests the pointer below it.
+        fn autoscroll_down(app: &mut App, ctx: &egui::Context, press: egui::Pos2) {
+            let middle = |pressed| egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Middle,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                app,
+                ctx,
+                vec![egui::Event::PointerMoved(press), middle(true)],
+            );
+            frame(app, ctx, vec![middle(false)]);
+            assert!(app.autoscroll.active(), "a middle click arms at {press:?}");
+            let below = press + egui::vec2(0.0, 90.0);
+            for _ in 0..30 {
+                frame(app, ctx, vec![egui::Event::PointerMoved(below)]);
+            }
+        }
+        /// Stops the gesture with Escape.
+        fn stop(app: &mut App, ctx: &egui::Context) {
+            let escape = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, ctx, vec![escape(true)]);
+            frame(app, ctx, vec![escape(false)]);
+            assert!(!app.autoscroll.active());
+        }
+
+        let mut app = app();
+        app.settings.middle_click_autoscroll = true;
+        if !fastframe_scroll::autoscroll::enabled(true) {
+            return;
+        }
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        let row = |ctx: &egui::Context, id: &str| {
+            ctx.data(|data| data.get_temp::<egui::Rect>(crate::ui::chats::chat_row_id(id)))
+        };
+        let (chat, start) = sample_ids()
+            .into_iter()
+            .filter_map(|id| row(&ctx, id).map(|rect| (id.to_owned(), rect)))
+            .filter(|(_, rect)| rect.top() > 150.0 && rect.bottom() < 400.0)
+            .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+            .expect("a chat row low in the list");
+        autoscroll_down(&mut app, &ctx, start.center() - egui::vec2(0.0, 40.0));
+        let moved = row(&ctx, &chat).expect("the row's rect").top();
+        assert!(
+            moved < start.top() - 40.0,
+            "the chat list scrolled: the row went from {} to {moved}",
+            start.top()
+        );
+        stop(&mut app, &ctx);
+
+        message_info_sample(&mut app, true);
+        let mut before = Vec::new();
+        for _ in 0..4 {
+            before = frame(&mut app, &ctx, Vec::new());
+        }
+        let Some(Dialog::MessageInfo { chat, message }) = app.dialog.clone() else {
+            panic!("no message info");
+        };
+        let id = crate::ui::conversation::bubble_id(&chat, &message);
+        let viewport = ctx
+            .data(|data| data.get_temp::<egui::Rect>(id.with("message-info-viewport")))
+            .expect("message info drew");
+        let content = ctx
+            .data(|data| data.get_temp::<egui::Vec2>(id.with("message-info-content")))
+            .expect("message info drew");
+        assert!(content.y > viewport.height(), "the dialog has more below");
+        let (label, at) = before
+            .iter()
+            .filter(|(_, pos)| viewport.shrink(8.0).contains(*pos) && pos.y > viewport.center().y)
+            .filter(|(text, _)| before.iter().filter(|(other, _)| other == text).count() == 1)
+            .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .cloned()
+            .expect("a line of the dialog");
+        autoscroll_down(&mut app, &ctx, viewport.center());
+        let after = frame(&mut app, &ctx, Vec::new());
+        let moved = after
+            .iter()
+            .find(|(text, _)| *text == label)
+            .map_or(f32::NEG_INFINITY, |(_, pos)| pos.y);
+        assert!(
+            moved < at.y - 40.0,
+            "message info scrolled: {label:?} went from {} to {moved}",
+            at.y
+        );
+    }
+
     /// Selection scrolls only near a view edge.
     #[test]
     fn a_drag_at_the_edge_scrolls_and_in_the_middle_does_not() {

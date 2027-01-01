@@ -1,5 +1,6 @@
 //! Modal UI for the integrated in-app browser / reader (module 26).
 
+use fastframe_scroll::autoscroll;
 use std::ops::Range;
 
 use egui::{
@@ -206,12 +207,14 @@ pub fn show_browser(
         .corner_radius(CornerRadius::same(theme::RADIUS))
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("gb-browser-article-scroll")
-                .max_height(viewport_h)
-                .min_scrolled_height(viewport_h)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+            autoscroll::show(
+                ui,
+                "gb-browser-article-scroll",
+                egui::ScrollArea::vertical()
+                    .max_height(viewport_h)
+                    .min_scrolled_height(viewport_h)
+                    .auto_shrink([false, false]),
+                |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 10.0;
 
@@ -272,7 +275,8 @@ pub fn show_browser(
                             );
                         });
                     }
-                });
+                },
+            );
         });
 
     if retry_clicked {
@@ -577,7 +581,8 @@ fn render_quote(ui: &mut egui::Ui, palette: &Palette, text: &str) {
                 .font(theme::regular(13.5))
                 .italics()
                 .color(palette.secondary);
-            ui.add(egui::Label::new(rich).wrap().selectable(true));
+            let response = ui.add(egui::Label::new(rich).wrap().selectable(true));
+            autoscroll::primary_drag(ui, &response);
         });
     let bar = Rect::from_min_max(
         response.response.rect.left_top(),
@@ -598,6 +603,7 @@ fn render_code_block(ui: &mut egui::Ui, palette: &Palette, index: usize, code: &
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            #[expect(clippy::disallowed_methods, reason = "only vertical lists autoscroll")]
             egui::ScrollArea::horizontal()
                 .id_salt(("gb-browser-code", index))
                 .auto_shrink([false, true])
@@ -605,7 +611,8 @@ fn render_code_block(ui: &mut egui::Ui, palette: &Palette, index: usize, code: &
                     let rich = egui::RichText::new(code)
                         .font(FontId::monospace(12.5))
                         .color(palette.text);
-                    ui.add(egui::Label::new(rich).selectable(true));
+                    let response = ui.add(egui::Label::new(rich).selectable(true));
+                    autoscroll::primary_drag(ui, &response);
                 });
         });
 }

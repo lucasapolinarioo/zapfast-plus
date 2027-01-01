@@ -1,6 +1,7 @@
 //! The left panel: the chat list.
 
 use egui::{Align, Frame, Key, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
+use fastframe_scroll::autoscroll;
 
 use crate::app::App;
 use crate::model::{Action, Chat, ChatActivity, ChatFilter, Contact, Dialog, Message, Page};
@@ -826,9 +827,11 @@ fn starred_list(app: &mut App, ui: &mut egui::Ui) {
     // Rows read the list from the app while they hand their actions back, so
     // the actions are collected here and applied once the list is drawn.
     let mut actions = Vec::new();
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "starred-messages",
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        |ui| {
             for entry in &app.starred {
                 if app
                     .chat(&entry.message.chat)
@@ -846,7 +849,8 @@ fn starred_list(app: &mut App, ui: &mut egui::Ui) {
                     &mut actions,
                 );
             }
-        });
+        },
+    );
     app.actions.append(&mut actions);
 }
 
@@ -1083,9 +1087,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let row_height = theme::ROW_HEIGHT;
     let total = chats.len();
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("chat-list")
-        .auto_shrink([false, false]);
+    let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-list"));
     if let Some(offset) = super::widgets::take_scroll_offset(ui.ctx(), list_id) {
         scroll_area = scroll_area.vertical_scroll_offset(offset.y);
@@ -1134,31 +1136,38 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
     } else {
         0.0
     };
-    let output = scroll_area.show_rows(ui, row_height, total, |ui, range| {
-        if carried != 0.0 {
-            ui.scroll_with_delta_animation(
-                vec2(0.0, carried),
-                egui::style::ScrollAnimation::none(),
-            );
-        }
-        for index in range {
-            let chat = &chats[index];
-            // Key by chat so an open menu survives list reordering.
-            let response = ui
-                .push_id(("chat", &chat.id), |ui| row(app, ui, chat))
-                .inner;
-            // Store the row rect for interaction tests.
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(chat_row_id(&chat.id), response.rect));
-            #[cfg(test)]
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(chat_row_id(&chat.id).with("widget"), response.id);
-            });
-            if response.clicked() && !app.show_archived {
-                app.actions.push(Action::KeepUnread(chat.id.clone()));
+    let output = autoscroll::show_rows(
+        ui,
+        "chat-list",
+        scroll_area,
+        row_height,
+        total,
+        |ui, range| {
+            if carried != 0.0 {
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, carried),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
-        }
-    });
+            for index in range {
+                let chat = &chats[index];
+                // Key by chat so an open menu survives list reordering.
+                let response = ui
+                    .push_id(("chat", &chat.id), |ui| row(app, ui, chat))
+                    .inner;
+                // Store the row rect for interaction tests.
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(chat_row_id(&chat.id), response.rect));
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(chat_row_id(&chat.id).with("widget"), response.id);
+                });
+                if response.clicked() && !app.show_archived {
+                    app.actions.push(Action::KeepUnread(chat.id.clone()));
+                }
+            }
+        },
+    );
     if !copy {
         ui.ctx()
             .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.clamped_offset().y));
@@ -1258,9 +1267,7 @@ fn locked_list(app: &mut App, ui: &mut egui::Ui) {
     }
     let chats: Vec<Chat> = chats.into_iter().cloned().collect();
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("locked-chats")
-        .auto_shrink([false, false]);
+    let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     let target_row = app
         .scroll_chat_into_view
         .as_ref()
@@ -1281,11 +1288,18 @@ fn locked_list(app: &mut App, ui: &mut egui::Ui) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
         app.scroll_chat_into_view = None;
     }
-    scroll_area.show_rows(ui, theme::ROW_HEIGHT, chats.len(), |ui, range| {
-        for chat in &chats[range] {
-            ui.push_id(("chat", &chat.id), |ui| row(app, ui, chat));
-        }
-    });
+    autoscroll::show_rows(
+        ui,
+        "locked-chats",
+        scroll_area,
+        theme::ROW_HEIGHT,
+        chats.len(),
+        |ui, range| {
+            for chat in &chats[range] {
+                ui.push_id(("chat", &chat.id), |ui| row(app, ui, chat));
+            }
+        },
+    );
 }
 
 /// Returns the smallest offset that fully reveals a fixed-height row.
@@ -1330,10 +1344,11 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
-        .id_salt("search-results")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    autoscroll::show(
+        ui,
+        "search-results",
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        |ui| {
             if !chats.is_empty() {
                 section(ui, &palette, "Chats");
                 for chat in &chats {
@@ -1396,7 +1411,8 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             ui.add_space(8.0);
-        });
+        },
+    );
 }
 
 /// Whether a row of `height` about to be laid out at the cursor lies
@@ -2081,7 +2097,6 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
     // Exactly the height the rail gives it: egui's least scrolled height
     // would reach past the window's bottom in a short one.
     let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("chat-rail")
         .auto_shrink([false, false])
         .min_scrolled_height(0.0);
     let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-rail"));
@@ -2140,29 +2155,36 @@ pub(super) fn compact_list(app: &mut App, ui: &mut egui::Ui) {
         app.scroll_route.take(pane)
     };
     // Only the avatars on screen are laid out, however many chats there are.
-    let output = scroll_area.show_rows(ui, COMPACT_CELL, chats.len(), |ui, range| {
-        let mut focused = None;
-        if carried != 0.0 {
-            ui.scroll_with_delta_animation(
-                vec2(0.0, carried),
-                egui::style::ScrollAnimation::none(),
-            );
-        }
-        for chat in &chats[range] {
-            let response = ui
-                .push_id(("chat", &chat.id), |ui| {
-                    compact_row(app, ui, chat, column_shown)
-                })
-                .inner;
-            if response.clicked() && !app.locked_folder_open() && !app.show_archived {
-                app.actions.push(Action::KeepUnread(chat.id.clone()));
+    let output = autoscroll::show_rows(
+        ui,
+        "chat-rail",
+        scroll_area,
+        COMPACT_CELL,
+        chats.len(),
+        |ui, range| {
+            let mut focused = None;
+            if carried != 0.0 {
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, carried),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
-            if response.has_focus() {
-                focused = Some((response, chat.id.clone()));
+            for chat in &chats[range] {
+                let response = ui
+                    .push_id(("chat", &chat.id), |ui| {
+                        compact_row(app, ui, chat, column_shown)
+                    })
+                    .inner;
+                if response.clicked() && !app.locked_folder_open() && !app.show_archived {
+                    app.actions.push(Action::KeepUnread(chat.id.clone()));
+                }
+                if response.has_focus() {
+                    focused = Some((response, chat.id.clone()));
+                }
             }
-        }
-        focused
-    });
+            focused
+        },
+    );
     // The rail itself scrolls in a short window. The inner scroll area has
     // consumed the avatar's focus target; reveal its viewport in the outer
     // one as well, so a focused avatar cannot stay clipped by the rail.
