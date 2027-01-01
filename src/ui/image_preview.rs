@@ -123,6 +123,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 preview.path()
             }
             .map(Path::to_path_buf);
+            // The picture on screen, and the part of the stage a click beside
+            // it closes the viewer from.
             let drawn = if clip {
                 video(
                     app,
@@ -134,6 +136,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &message,
                     &mut actions,
                 )
+                .map(|drawn| (drawn, stage))
             } else {
                 still(
                     app,
@@ -148,9 +151,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &mut actions,
                 )
             };
-            // Zoomed, the stage's scrollbars sit in the field and take its clicks.
-            if let Some(drawn) = drawn.filter(|_| clip || preview.is_fit()) {
-                field_click(ui, stage, drawn, &mut actions);
+            if let Some((drawn, field)) = drawn {
+                field_click(ui, field, drawn, &mut actions);
             }
             if strip {
                 navigation_overlay(ui, stage, &palette, app.locale, clip, &mut actions);
@@ -195,9 +197,11 @@ fn panes(window: Rect, strip: bool) -> (Rect, Rect, Rect) {
 /// Closes the viewer on a click on the field the picture leaves uncovered:
 /// the pan area under it holds the whole stage, so the strip beside a picture
 /// would otherwise swallow the click. The controls laid over the picture are
-/// added after this, so they keep their own clicks.
-fn field_click(ui: &mut egui::Ui, stage: Rect, drawn: Rect, actions: &mut Vec<Action>) {
-    for (index, panel) in field_panels(stage, drawn).into_iter().enumerate() {
+/// added after this, so they keep their own clicks. `field` is the stage less
+/// the scroll bars a zoomed picture shows, which keep theirs (#1268); the
+/// panels only take clicks, so a drag on them still pans the picture.
+fn field_click(ui: &mut egui::Ui, field: Rect, drawn: Rect, actions: &mut Vec<Action>) {
+    for (index, panel) in field_panels(field, drawn).into_iter().enumerate() {
         if ui
             .interact(
                 panel,
@@ -212,6 +216,24 @@ fn field_click(ui: &mut egui::Ui, stage: Rect, drawn: Rect, actions: &mut Vec<Ac
     }
 }
 
+/// The stage less the strips along its right and bottom edges where the
+/// scroll area draws a bar: one for each axis its content overflows.
+fn without_scroll_bars(
+    stage: Rect,
+    overflows: [bool; 2],
+    style: &egui::style::ScrollStyle,
+) -> Rect {
+    let bar = style.bar_width + style.bar_outer_margin;
+    let mut field = stage;
+    if overflows[0] {
+        field.max.y = (field.max.y - bar).max(field.min.y);
+    }
+    if overflows[1] {
+        field.max.x = (field.max.x - bar).max(field.min.x);
+    }
+    field
+}
+
 /// The four parts of the stage around the picture, empty where it covers them.
 fn field_panels(stage: Rect, drawn: Rect) -> [Rect; 4] {
     let drawn = drawn.intersect(stage);
@@ -221,6 +243,13 @@ fn field_panels(stage: Rect, drawn: Rect) -> [Rect; 4] {
         Rect::from_x_y_ranges(stage.min.x..=drawn.min.x, drawn.y_range()),
         Rect::from_x_y_ranges(drawn.max.x..=stage.max.x, drawn.y_range()),
     ]
+}
+
+fn viewer_title(chat_title: String, sender: Option<&str>, group: bool) -> String {
+    match sender.filter(|name| !name.is_empty()) {
+        Some(name) if group => format!("{name} · {chat_title}"),
+        _ => chat_title,
+    }
 }
 
 /// Title, the actions that reach the message, and the zoom controls.
@@ -249,6 +278,35 @@ fn header(
                     str::to_owned,
                 )
         });
+    // Prefer the sender carried by the album item, which is available even
+    // when the message is no longer loaded in memory; fall back to the live
+    // conversation row, then to nothing. Our own id resolves to the localized
+    // "You" label instead of relying on display_name_or's hardcoded one.
+    let sender = item
+        .map(|item| {
+            if app.me.as_deref() == Some(item.sender.as_str()) {
+                crate::i18n::gettext(app.locale, "You").into_owned()
+            } else {
+                app.display_name_or(&item.sender, item.sender_name.as_deref())
+            }
+        })
+        .or_else(|| {
+            app.conversations
+                .get(chat)
+                .and_then(|conversation| conversation.message(preview.message()))
+                .map(|row| {
+                    if app.me.as_deref() == Some(row.sender.as_str()) {
+                        crate::i18n::gettext(app.locale, "You").into_owned()
+                    } else {
+                        app.display_name_or(&row.sender, row.sender_name.as_deref())
+                    }
+                })
+        });
+    let title = viewer_title(
+        title,
+        sender.as_deref(),
+        app.chat(chat).is_some_and(|known| known.is_group()),
+    );
     let message = preview.message().to_owned();
     // The file already on the computer, when the item has one: the header
     // offers Save as for it, as the message menu does, instead of fetching it
@@ -262,6 +320,11 @@ fn header(
             .is_some_and(|row| row.content.is_view_once_media());
     let is_strict_view_once = app.is_strict_view_once_message(chat, &message);
     let has_message = item.is_some() || is_strict_view_once;
+    let forwardable = app
+        .conversations
+        .get(chat)
+        .and_then(|conversation| conversation.message(&message))
+        .is_none_or(crate::app::can_forward);
     // A motion photo's clip, when the photo on screen has one.
     let motion = app
         .conversations
@@ -304,26 +367,27 @@ fn header(
                 {
                     actions.push(Action::OpenFile(path.to_owned()));
                 }
+                let copy_label = if clip { "Copy video" } else { "Copy image" };
                 let copy_hint = format!(
                     "{} ({})",
-                    crate::i18n::gettext(app.locale, "Copy image"),
+                    crate::i18n::gettext(app.locale, copy_label),
                     super::keys::label("Ctrl+C"),
                 );
-                // A clip is played, never decoded as an image, so copying it
-                // could only fail: the action is left out here, and the
-                // shortcut is gated on the same rule in `keys`.
-                if !clip
-                    && theme::icon_button(
-                        ui,
-                        Icon::Copy,
-                        18.0,
-                        palette.secondary,
-                        palette.text,
-                        &copy_hint,
-                    )
-                    .clicked()
+                if theme::icon_button(
+                    ui,
+                    Icon::Copy,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    &copy_hint,
+                )
+                .clicked()
                 {
-                    actions.push(Action::CopyImage(path.to_owned()));
+                    actions.push(if clip {
+                        Action::CopyFile(preview.clip_path().unwrap_or(path).to_owned())
+                    } else {
+                        Action::CopyImage(path.to_owned())
+                    });
                 }
             }
             if let Some(motion) = &motion {
@@ -445,6 +509,7 @@ fn header(
                     });
                 }
                 if !is_strict_view_once
+                    && forwardable
                     && theme::icon_button(
                         ui,
                         Icon::Forward,
@@ -622,7 +687,7 @@ fn still(
     message: &str,
     stage: Rect,
     actions: &mut Vec<Action>,
-) -> Option<Rect> {
+) -> Option<(Rect, Rect)> {
     let palette = app.palette;
     let canvas = stage.size();
     // An item whose attachment is not here yet is shown for what it is, with
@@ -680,30 +745,14 @@ fn still(
                             let save_label = crate::i18n::gettext(app.locale, "Save as…");
                             let open_label =
                                 crate::i18n::gettext(app.locale, "Open in another app");
-                            let menu_width = crate::ui::widgets::menu_width(
-                                ui,
-                                &[&copy_label, &save_label, &open_label],
-                                true,
-                            )
-                            .max(180.0);
-                            egui::Popup::context_menu(&image_response)
-                                .width(menu_width)
-                                .frame(crate::ui::widgets::menu_frame(&palette))
-                                .show(|ui| {
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Copy),
-                                        &copy_label,
-                                    ) {
+                            fastframe_ui::Menu::new().min_width(180.0).show_context(
+                                &image_response,
+                                |ui| {
+                                    if crate::ui::menu::item(ui, Some(Icon::Copy), &copy_label) {
                                         app.actions.push(Action::CopyImage(path.to_owned()));
                                     }
-                                    if crate::ui::widgets::menu_item(
-                                        ui,
-                                        &palette,
-                                        Some(Icon::Download),
-                                        &save_label,
-                                    ) {
+                                    if crate::ui::menu::item(ui, Some(Icon::Download), &save_label)
+                                    {
                                         let name = path
                                             .file_name()
                                             .and_then(|name| name.to_str())
@@ -714,15 +763,15 @@ fn still(
                                             name,
                                         });
                                     }
-                                    if crate::ui::widgets::menu_item(
+                                    if crate::ui::menu::item(
                                         ui,
-                                        &palette,
                                         Some(Icon::ExternalLink),
                                         &open_label,
                                     ) {
                                         app.actions.push(Action::OpenFile(path.to_owned()));
                                     }
-                                });
+                                },
+                            );
                         }
                         (
                             ui.layout()
@@ -736,9 +785,8 @@ fn still(
                 .inner
             });
             let (picture, double_clicked) = output.inner;
-            // Stored after the scroll area, which clamps its offset to this
-            // frame's size; the next frame lays out the zoomed size with the
-            // pointed-at pixel still under the pointer.
+            // Handed to the next frame's scroll area, which lays out the
+            // zoomed size with the pointed-at pixel still under the pointer.
             if let Some((pointer, zoomed)) = zoom {
                 let anchored = crate::image_preview::anchored_offset(
                     canvas,
@@ -770,8 +818,14 @@ fn still(
                     preview.fit();
                 }
             }
-            // The part of the picture the scroll area leaves on screen.
-            Some(picture.intersect(output.inner_rect))
+            // The part of the picture the scroll area leaves on screen, and the
+            // field around it that is not a scroll bar.
+            let overflows = [
+                output.content_size.x > output.inner_rect.width(),
+                output.content_size.y > output.inner_rect.height(),
+            ];
+            let field = without_scroll_bars(stage, overflows, &ui.spacing().scroll);
+            Some((picture.intersect(output.inner_rect), field))
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
             theme::paint_spinner(ui, stage, 28.0, palette.accent);
@@ -994,7 +1048,7 @@ fn video(
                 locale: app.locale,
                 accent: palette.accent,
                 expanded: true,
-                show_window_button: true,
+                window: true,
             },
             message,
             path,
@@ -1160,6 +1214,30 @@ fn tile_of(item: &MediaItem) -> Tile {
 }
 
 #[cfg(test)]
+mod title_tests {
+    use super::viewer_title;
+
+    #[test]
+    fn a_group_names_the_sender_before_its_own_name() {
+        assert_eq!(
+            viewer_title("Studio".into(), Some("Ada"), true),
+            "Ada · Studio"
+        );
+    }
+
+    #[test]
+    fn a_one_to_one_chat_keeps_its_own_name() {
+        assert_eq!(viewer_title("Ada".into(), Some("Ada"), false), "Ada");
+    }
+
+    #[test]
+    fn an_unknown_sender_keeps_the_chat_name() {
+        assert_eq!(viewer_title("Studio".into(), None, true), "Studio");
+        assert_eq!(viewer_title("Studio".into(), Some(""), true), "Studio");
+    }
+}
+
+#[cfg(test)]
 mod tile_tests {
     use super::*;
     use crate::model::MediaItem;
@@ -1205,6 +1283,8 @@ mod tile_tests {
                     video,
                     path: None,
                     thumbnail: Some(png.into_inner()),
+                    sender: String::new(),
+                    sender_name: None,
                 };
                 let rect = Rect::from_min_size(pos2(16.0, 16.0), Vec2::splat(THUMB));
                 let uri =
@@ -1289,6 +1369,8 @@ mod tile_tests {
                 video: false,
                 path: Some(path.clone()),
                 thumbnail: None,
+                sender: String::new(),
+                sender_name: None,
             };
             let ctx = egui::Context::default();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1348,6 +1430,8 @@ mod tile_tests {
             video: false,
             path: Some(PathBuf::from("/photos/a.jpg")),
             thumbnail: Some(vec![1, 2, 3]),
+            sender: String::new(),
+            sender_name: None,
         };
         assert_eq!(tile_of(&stored), Tile::Stored);
         let file_only = MediaItem {
@@ -1502,6 +1586,13 @@ fn navigation_overlay(
 
 /// Height kept below a sticker for its favorite button and the card margins.
 const STICKER_BUTTON_ROOM: f32 = 110.0;
+/// Height kept for each line naming the sticker's pack or publisher, the gap
+/// after them included.
+const STICKER_LINE_ROOM: f32 = 26.0;
+/// The smallest side a sticker is shrunk to on a short window.
+const STICKER_MIN_SIDE: f32 = 64.0;
+/// Space between the pack's lines and the favorite button.
+const STICKER_LABEL_GAP: f32 = 12.0;
 /// A sticker's side in the viewer, as in WhatsApp's: a card, not the window.
 /// Animated frames are decoded at most 320 pixels wide, so this stays sharp.
 const STICKER_VIEW_SIDE: f32 = 300.0;
@@ -1514,7 +1605,23 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
     };
     let palette = app.palette;
     let favorite = preview.favorite(&app.stickers_saved).cloned();
-    let side = sticker_side(ctx.content_rect().size());
+    // The pack's name and publisher, as WhatsApp shows them under a sticker.
+    let mut labels: Vec<_> = [
+        preview
+            .pack_name()
+            .map(|text| (text, theme::medium(14.5), palette.text)),
+        preview
+            .publisher()
+            .map(|text| (text, theme::regular(13.0), palette.secondary)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let viewport = ctx.content_rect().size();
+    // The publisher goes first, then the name, before the button would leave
+    // a very short window.
+    labels.truncate(sticker_lines(viewport, labels.len()));
+    let side = sticker_side(viewport, labels.len());
     let card = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
@@ -1532,7 +1639,18 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
                 // stop, before the favorite button.
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::splat(side), egui::Sense::CLICK);
+                if let Some(message) = &preview.sound {
+                    super::conversation::sound_in_step(
+                        ui.ctx(),
+                        sticker_modal_id().with("sound-step"),
+                        preview.path(),
+                        app.player.status(message).state,
+                    );
+                }
                 paint_sticker(ui, &preview, rect, &palette);
+                if let Some(message) = &preview.sound {
+                    sticker_sound_badge(ui, app, message, rect);
+                }
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -1540,6 +1658,14 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
                     app.actions.push(Action::CloseStickerPreview);
                 }
                 ui.add_space(16.0);
+                for (text, font, color) in &labels {
+                    let line = crate::ui::widgets::line(ui, text, font.clone(), *color, side, 1);
+                    let (_, rect) = ui.allocate_space(line.size());
+                    line.paint(ui, rect.min, *color);
+                }
+                if !labels.is_empty() {
+                    ui.add_space(STICKER_LABEL_GAP);
+                }
                 // Favorites sync still assumes WebP media. Never advertise
                 // it for native .was stickers until that protocol path exists.
                 if preview
@@ -1575,6 +1701,28 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// The speaker over an audio sticker's large view, as on its bubble.
+fn sticker_sound_badge(ui: &mut egui::Ui, app: &mut App, message: &str, rect: egui::Rect) {
+    let Some(chat) = app.open_chat.clone() else {
+        return;
+    };
+    let Some(audio) = app
+        .conversations
+        .get(&chat)
+        .and_then(|conversation| conversation.message(message))
+        .and_then(|row| row.content.sticker_audio())
+    else {
+        return;
+    };
+    let state = app.player.status(message).state;
+    let id = sticker_modal_id().with("sound");
+    let badge = super::conversation::sound_badge(ui, id, rect, state, audio, app.locale);
+    if badge.clicked() {
+        let action = super::conversation::sound_action(&chat, message, audio, state);
+        app.actions.push(action);
+    }
+}
+
 /// The sticker view's `Modal`, the layer it is drawn on.
 pub(crate) fn sticker_modal_id() -> egui::Id {
     egui::Id::unique("sticker-preview")
@@ -1587,8 +1735,22 @@ pub fn sticker_favorite_id() -> egui::Id {
 
 /// Side of the square a sticker is shown in, shrunk only when the window
 /// cannot fit the card.
-fn sticker_side(viewport: Vec2) -> f32 {
-    ((viewport.y - STICKER_BUTTON_ROOM).min(viewport.x - 48.0)).clamp(64.0, STICKER_VIEW_SIDE)
+fn sticker_side(viewport: Vec2, lines: usize) -> f32 {
+    let room = STICKER_BUTTON_ROOM + lines as f32 * STICKER_LINE_ROOM;
+    ((viewport.y - room).min(viewport.x - 48.0)).clamp(STICKER_MIN_SIDE, STICKER_VIEW_SIDE)
+}
+
+/// How many of `wanted` lines naming the pack fit above the favorite button
+/// while the sticker keeps its smallest side. A small window at a large
+/// interface zoom leaves too little height for all of them, and the card
+/// cannot scroll, so lines go rather than the button.
+fn sticker_lines(viewport: Vec2, wanted: usize) -> usize {
+    (0..=wanted)
+        .rev()
+        .find(|&lines| {
+            viewport.y >= STICKER_MIN_SIDE + STICKER_BUTTON_ROOM + lines as f32 * STICKER_LINE_ROOM
+        })
+        .unwrap_or(0)
 }
 
 fn paint_sticker(
@@ -1719,12 +1881,37 @@ mod tests {
 
     #[test]
     fn stickers_show_on_a_card_that_fits_small_windows() {
-        assert_eq!(sticker_side(vec2(1180.0, 780.0)), STICKER_VIEW_SIDE);
+        assert_eq!(sticker_side(vec2(1180.0, 780.0), 0), STICKER_VIEW_SIDE);
+        assert_eq!(sticker_side(vec2(1180.0, 780.0), 2), STICKER_VIEW_SIDE);
         assert_eq!(
-            sticker_side(vec2(1180.0, 300.0)),
+            sticker_side(vec2(1180.0, 300.0), 0),
             300.0 - STICKER_BUTTON_ROOM
         );
-        assert_eq!(sticker_side(vec2(10.0, 10.0)), 64.0);
+        // The pack's name and publisher take their room from the sticker.
+        assert_eq!(
+            sticker_side(vec2(1180.0, 300.0), 2),
+            300.0 - STICKER_BUTTON_ROOM - 2.0 * STICKER_LINE_ROOM
+        );
+        assert_eq!(sticker_side(vec2(10.0, 10.0), 2), 64.0);
+        // A window too short for every line (the smallest window at a large
+        // interface zoom) drops the publisher, then the name, so the card
+        // never grows past what fitted without them.
+        assert_eq!(sticker_lines(vec2(1180.0, 780.0), 2), 2);
+        assert_eq!(sticker_lines(vec2(1180.0, 226.0), 2), 2);
+        assert_eq!(sticker_lines(vec2(1180.0, 225.0), 2), 1);
+        assert_eq!(sticker_lines(vec2(1180.0, 200.0), 2), 1);
+        assert_eq!(sticker_lines(vec2(1180.0, 199.0), 2), 0);
+        assert_eq!(sticker_lines(vec2(1180.0, 174.0), 1), 0);
+        assert_eq!(sticker_lines(vec2(1180.0, 100.0), 2), 0);
+        for height in [150.0, 174.0, 180.0, 200.0, 226.0, 300.0] {
+            let viewport = vec2(1180.0, height);
+            let lines = sticker_lines(viewport, 2);
+            let card = sticker_side(viewport, lines)
+                + STICKER_BUTTON_ROOM
+                + lines as f32 * STICKER_LINE_ROOM;
+            let without = sticker_side(viewport, 0) + STICKER_BUTTON_ROOM;
+            assert!(card <= height.max(without), "{height}: {card}");
+        }
         let square = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(600.0));
         assert_eq!(fit_within(vec2(512.0, 512.0), square), square);
         assert_eq!(
@@ -1790,6 +1977,21 @@ mod tests {
         // because the row is wider than the strip.
         assert_eq!(pad(40), 0.0);
         assert!(row(40) > inner.width());
+    }
+
+    /// A zoomed picture's scroll bars keep their clicks: the field stops
+    /// short of the edge each overflowing axis draws its bar along.
+    #[test]
+    fn the_field_leaves_the_scroll_bars_their_clicks() {
+        let stage = Rect::from_min_size(pos2(0.0, 56.0), vec2(800.0, 400.0));
+        let style = egui::style::ScrollStyle::default();
+        let bar = style.bar_width + style.bar_outer_margin;
+        assert_eq!(without_scroll_bars(stage, [false, false], &style), stage);
+        let tall = without_scroll_bars(stage, [false, true], &style);
+        assert_eq!(tall.max, pos2(800.0 - bar, 456.0));
+        let wide = without_scroll_bars(stage, [true, false], &style);
+        assert_eq!(wide.max, pos2(800.0, 456.0 - bar));
+        assert_eq!(tall.min, stage.min);
     }
 
     /// The parts of the stage the picture leaves uncovered are the viewer's:

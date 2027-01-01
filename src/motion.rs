@@ -5,17 +5,20 @@
 //! that can answer the `WM_GETOBJECT` messages a screen reader sends to the
 //! window. Each one waits for the next frame, a key press needs many, and
 //! NVDA freezes for a second or two per key press while, say, a contact is
-//! typing. So while a reader is attached, animations that only show that
-//! something is happening (typing dots, spinners, the recording light) draw
-//! about ten frames a second. Their phase follows the clock, so they move in
-//! steps rather than slow down. Without a reader every request is exactly
-//! what it was. Video and other content keep their own rate.
+//! typing. So while a reader is attached, decorative animations (the
+//! highlight of a message jumped to, a scrolling line) draw about ten frames
+//! a second. Their phase follows the clock, so they move in steps rather
+//! than slow down. Without a reader every request is exactly what it was.
+//! Busy indicators (spinners, the typing dots) step ten times a second
+//! anyway, on fastframe-ui's `motion::indicator_time`. Video and other
+//! content keep their own rate.
 
-use std::time::Duration;
-
-/// The wait between frames of a stepped animation: about ten frames a
-/// second, which leaves the window's thread about as free as when idle.
-pub const STEP: Duration = Duration::from_millis(100);
+// The probe, the step and the pacing are fastframe-ui's, which took them
+// from here: `STEP` is about ten frames a second, which leaves the window's
+// thread about as free as when idle, and `request_frame_after` asks for a
+// frame after a delay, or at least a `STEP` while a screen reader is
+// attached.
+pub use fastframe_ui::motion::{STEP, request_frame_after, screen_reader_attached};
 
 /// Leave an idle text cursor visible instead of repainting it indefinitely.
 const CURSOR_BLINK_IDLE: f64 = 5.0;
@@ -78,15 +81,6 @@ pub fn idle_text_cursor(ui: &mut egui::Ui, user_input: bool) -> Option<CursorSty
     }
 }
 
-/// Whether a screen reader, or another assistive client, reads the window.
-/// egui has no public flag, but it builds accessibility nodes only while
-/// AccessKit is active, and the root's node always exists then, so probing
-/// it adds nothing to the tree.
-pub fn screen_reader_attached(ctx: &egui::Context) -> bool {
-    ctx.accesskit_node_builder(egui::accesskit_root_id(), |_| ())
-        .is_some()
-}
-
 /// Asks for the next frame of a decorative animation: at the next refresh,
 /// or a [`STEP`] later while a screen reader is attached.
 #[track_caller]
@@ -98,58 +92,10 @@ pub fn request_frame(ctx: &egui::Context) {
     }
 }
 
-/// Like [`request_frame`], for an animation that already waits `delay`
-/// between frames: at least a [`STEP`] while a screen reader is attached.
-#[track_caller]
-pub fn request_frame_after(ctx: &egui::Context, delay: Duration) {
-    ctx.request_repaint_after(frame_delay(ctx, delay));
-}
-
-/// `delay`, or at least a [`STEP`] while a screen reader is attached.
-pub fn frame_delay(ctx: &egui::Context, delay: Duration) -> Duration {
-    if screen_reader_attached(ctx) {
-        delay.max(STEP)
-    } else {
-        delay
-    }
-}
-
-/// egui's own spinner, which asks for every frame, stepped while a screen
-/// reader is attached. Without one this is exactly `ui.spinner()`.
-pub fn egui_spinner(ui: &mut egui::Ui) -> egui::Response {
-    if !screen_reader_attached(ui.ctx()) {
-        return ui.spinner();
-    }
-    // The same size, node and stroke as `egui::Spinner`, but stepped.
-    let size = ui.style().spacing.interact_size.y;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
-    if ui.is_rect_visible(rect) {
-        request_frame(ui.ctx());
-        let color = ui.visuals().strong_text_color();
-        let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
-        let n_points = (radius.round() as u32).clamp(8, 128);
-        let time = ui.input(|input| input.time);
-        let start_angle = time * std::f64::consts::TAU;
-        let end_angle = start_angle + 240_f64.to_radians() * time.sin();
-        let points = (0..n_points)
-            .map(|index| {
-                let angle = egui::emath::lerp(
-                    start_angle..=end_angle,
-                    f64::from(index) / f64::from(n_points),
-                );
-                let (sin, cos) = angle.sin_cos();
-                rect.center() + radius * egui::vec2(cos as f32, sin as f32)
-            })
-            .collect();
-        ui.painter()
-            .add(egui::Shape::line(points, egui::Stroke::new(3.0, color)));
-    }
-    response
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -178,11 +124,11 @@ pub(crate) mod tests {
             let _cursor_style = idle_text_cursor(ui, false);
             ui.add(egui::TextEdit::singleline(&mut text).id(field));
         };
+        // egui styles a widget it has not seen before by its default state
+        // and asks for another pass to style it right.
         let _ = delay_after(&ctx, 1.0, &mut draw);
-        // The cursor's transition to a steady state may schedule one final
-        // frame; subsequent idle frames must stop requesting repaints.
-        let _ = delay_after(&ctx, 7.0, &mut draw);
-        let (idle, _) = delay_after(&ctx, 7.1, &mut draw);
+        let _ = delay_after(&ctx, 1.1, &mut draw);
+        let (idle, _) = delay_after(&ctx, 7.0, &mut draw);
         assert!(idle > Duration::from_secs(1), "idle redraw in {idle:?}");
 
         let (active, _) = delay_after(&ctx, 8.0, |ui| {
@@ -255,9 +201,9 @@ pub(crate) mod tests {
         panic!("egui kept asking for frames");
     }
 
-    /// A reader's decorative animation should wait roughly one step.
+    /// A delay of one step: egui waits as long as it is asked to.
     fn is_a_step(delay: Duration) -> bool {
-        delay >= Duration::from_millis(90) && delay <= STEP
+        delay == STEP
     }
 
     #[test]
@@ -301,7 +247,7 @@ pub(crate) mod tests {
             })
             .0
         };
-        // egui 0.38 reports the requested delay without subtracting a frame.
+        // Without a reader every delay is what was asked for.
         assert_eq!(timed(false, 33), Duration::from_millis(33));
         assert_eq!(timed(false, 150), Duration::from_millis(150));
         assert!(is_a_step(timed(true, 33)), "{:?}", timed(true, 33));
@@ -332,32 +278,5 @@ pub(crate) mod tests {
         assert!((18..=24).contains(&stepped), "{stepped} frames in 2 s");
         let plain = frames_in_two_seconds(false);
         assert!(plain >= 118, "{plain} frames in 2 s");
-    }
-
-    #[test]
-    fn the_stepped_egui_spinner_draws_egui_s_own_at_the_same_time() {
-        let draw = |reader: bool, time: f64| {
-            let ctx = reading(reader);
-            let mut node = None;
-            let (delay, shapes) = delay_after(&ctx, time, |ui| {
-                let response = egui_spinner(ui);
-                node = Some(response.rect);
-            });
-            let shapes: Vec<_> = shapes.into_iter().map(|clipped| clipped.shape).collect();
-            (delay, shapes, node)
-        };
-        for time in [0.25, 1.7, 3.3] {
-            let (plain_delay, plain, plain_rect) = draw(false, time);
-            let (stepped_delay, stepped, stepped_rect) = draw(true, time);
-            assert_eq!(plain_delay, Duration::ZERO);
-            assert!(is_a_step(stepped_delay), "{stepped_delay:?}");
-            assert_eq!(plain_rect, stepped_rect);
-            assert_eq!(format!("{plain:?}"), format!("{stepped:?}"));
-        }
-        // And it still turns between steps.
-        assert_ne!(
-            format!("{:?}", draw(true, 1.0).1),
-            format!("{:?}", draw(true, 1.1).1)
-        );
     }
 }

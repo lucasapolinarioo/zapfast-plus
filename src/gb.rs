@@ -1536,10 +1536,8 @@ pub struct GbRuntimeState {
     /// Status publisher form and progress (modules 30 & 31).
     pub status_publish_busy: bool,
     pub status_publish_progress: Option<(usize, usize)>,
-    pub status_publish_caption: String,
     pub status_publish_hd: bool,
     pub status_publish_seg_secs: u32,
-    pub status_publish_text: String,
     /// Active chat whose per-chat privacy dialog is open (modules 9 & 10).
     pub privacy_edit_chat: Option<ChatId>,
     /// Active and queued attachment downloads snapshot (module 42).
@@ -1600,16 +1598,14 @@ pub struct GbRuntimeState {
     pub draft_broadcast_text: String,
     pub draft_broadcast_search: String,
     pub draft_broadcast_targets: HashSet<ChatId>,
-    pub status_selected: Option<String>,
     pub status_reply_draft: String,
     pub status_story_started: Option<std::time::Instant>,
+    pub status_story_elapsed: std::time::Duration,
     pub status_story_paused: bool,
-    pub status_show_composer: bool,
+    pub status_pending_open: Option<String>,
     pub status_audience_mode: StatusAudienceMode,
     pub status_audience_selected: HashSet<ChatId>,
     pub status_audience_search: String,
-    pub status_video_started: Option<String>,
-    pub status_video_failed: Option<String>,
     /// Whether the "Viewed by" viewer-list drawer is open on the Story Stage for an own status.
     pub status_viewers_open: bool,
     /// Last tick second for scheduled messages / reminders.
@@ -1648,10 +1644,8 @@ impl Default for GbRuntimeState {
             transfer_status: None,
             status_publish_busy: false,
             status_publish_progress: None,
-            status_publish_caption: String::new(),
             status_publish_hd: true,
             status_publish_seg_secs: 30,
-            status_publish_text: String::new(),
             privacy_edit_chat: None,
             active_downloads: Vec::new(),
             voice_preview_samples: None,
@@ -1694,16 +1688,14 @@ impl Default for GbRuntimeState {
             draft_broadcast_text: String::new(),
             draft_broadcast_search: String::new(),
             draft_broadcast_targets: HashSet::new(),
-            status_selected: None,
             status_reply_draft: String::new(),
             status_story_started: None,
+            status_story_elapsed: std::time::Duration::ZERO,
             status_story_paused: false,
-            status_show_composer: false,
+            status_pending_open: None,
             status_audience_mode: StatusAudienceMode::Default,
             status_audience_selected: HashSet::new(),
             status_audience_search: String::new(),
-            status_video_started: None,
-            status_video_failed: None,
             status_viewers_open: false,
             last_tick_sec: 0,
             last_status_prune_sec: 0,
@@ -1823,14 +1815,7 @@ impl GbRuntimeState {
         self.statuses.retain(|entry| {
             entry.timestamp <= 0 || now.saturating_sub(entry.timestamp) < STATUS_EXPIRY_SECS
         });
-        let removed = self.statuses.len() != before;
-        if removed
-            && let Some(selected) = self.status_selected.as_deref()
-            && !self.statuses.iter().any(|entry| entry.id == selected)
-        {
-            self.status_selected = None;
-        }
-        removed
+        self.statuses.len() != before
     }
 
     /// Loads saved status updates from `path` (best-effort, startup only),
@@ -2018,7 +2003,7 @@ pub fn match_auto_reply<'a>(
 
 /// Current local hour (`0..=23`).
 pub fn current_local_hour() -> u8 {
-    jiff::Zoned::now().hour().clamp(0, 23) as u8
+    jiff::ZonedDateTime::now().hour().clamp(0, 23) as u8
 }
 
 /// Minimum seconds between automatic replies to the same chat.
@@ -2224,7 +2209,7 @@ pub fn export_chat_media(
 /// Formats a Unix timestamp as `DD/MM HH:MM` in local time for reminders/schedules/statuses.
 pub fn format_local_short(ts: i64) -> String {
     jiff::Timestamp::from_second(ts)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map(|z| {
             format!(
                 "{:02}/{:02} {:02}:{:02}",

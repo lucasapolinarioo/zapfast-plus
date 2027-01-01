@@ -62,6 +62,18 @@ impl ThemeChoice {
             Self::Messages => "Messages",
         }
     }
+
+    /// The choice's name in the interface's language. "Messages" is the
+    /// theme's own name, and stays.
+    pub fn said(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Crimson => crate::i18n::gettext(locale, "AMOLED Crimson"),
+            Self::Dark => crate::i18n::gettext(locale, "Dark"),
+            Self::Light => crate::i18n::gettext(locale, "Light"),
+            Self::System => crate::i18n::gettext(locale, "Follow system"),
+            Self::Messages => "Messages".into(),
+        }
+    }
 }
 
 /// The typeface the interface is drawn with.
@@ -426,14 +438,6 @@ pub enum NotificationSound {
     Custom(std::path::PathBuf),
 }
 
-/// System device IDs for new calls. Each unset endpoint follows the system default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CallAudioSettings {
-    pub microphone: Option<String>,
-    pub speaker: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -469,6 +473,12 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub system_theme_cache: Option<crate::theme::CustomTheme>,
+    /// The theme as ZapFast last wrote it, set only when the file is
+    /// written: a `theme` or `custom_theme` that no longer matches it was
+    /// chosen by something else since (Home Manager, a hand edit, an older
+    /// release).
+    #[serde(default, skip_serializing)]
+    pub(crate) theme_written: Written,
     /// egui zoom factor.
     pub zoom: f32,
     pub sidebar_width: f32,
@@ -533,13 +543,15 @@ pub struct Settings {
     /// Proxy for WhatsApp, media, and updates, such as
     /// `socks5h://127.0.0.1:9050`. Empty follows `ALL_PROXY` / `HTTPS_PROXY`.
     pub proxy: String,
+    /// The current proxy endpoint the reader agreed calls may bypass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remembered_call_proxy: Option<crate::proxy::CallProxyKey>,
     /// Ask GitHub once a day whether a newer release exists.
     pub check_for_updates: bool,
     /// Download verified updates in the background; restarting remains explicit.
     pub download_updates_automatically: bool,
     /// Voice and audio playback speed multiplier.
     pub voice_speed: f32,
-    pub call_audio: CallAudioSettings,
     /// Pause other apps' media while recording, or while a voice message,
     /// audio, or video plays with sound.
     pub pause_other_media: bool,
@@ -585,9 +597,103 @@ pub struct Settings {
     pub window_y: Option<f32>,
     /// Whether the window was maximized when it last closed.
     pub window_maximized: bool,
-    /// GBWhatsApp-inspired privacy, productivity, media, status, and appearance features.
     #[serde(default)]
     pub gb: crate::gb::GbSettings,
+    pub devices: DevicePreferences,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicePreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_name: Option<String>,
+}
+
+impl DevicePreferences {
+    pub fn get(&self, kind: crate::calls::DeviceKind) -> Option<&str> {
+        match kind {
+            crate::calls::DeviceKind::Microphone => self.microphone.as_deref(),
+            crate::calls::DeviceKind::Speaker => self.speaker.as_deref(),
+            crate::calls::DeviceKind::Camera => self.camera.as_deref(),
+        }
+    }
+
+    pub fn name(&self, kind: crate::calls::DeviceKind) -> Option<&str> {
+        match kind {
+            crate::calls::DeviceKind::Microphone => self.microphone_name.as_deref(),
+            crate::calls::DeviceKind::Speaker => self.speaker_name.as_deref(),
+            crate::calls::DeviceKind::Camera => self.camera_name.as_deref(),
+        }
+    }
+
+    fn slot(
+        &mut self,
+        kind: crate::calls::DeviceKind,
+    ) -> (&mut Option<String>, &mut Option<String>) {
+        match kind {
+            crate::calls::DeviceKind::Microphone => {
+                (&mut self.microphone, &mut self.microphone_name)
+            }
+            crate::calls::DeviceKind::Speaker => (&mut self.speaker, &mut self.speaker_name),
+            crate::calls::DeviceKind::Camera => (&mut self.camera, &mut self.camera_name),
+        }
+    }
+
+    pub fn set(
+        &mut self,
+        kind: crate::calls::DeviceKind,
+        id: Option<String>,
+        name: Option<String>,
+    ) {
+        let id = id.filter(|id| !id.is_empty());
+        let name = id.as_ref().and(name.filter(|name| !name.trim().is_empty()));
+        let (slot, saved) = self.slot(kind);
+        *slot = id;
+        *saved = name;
+    }
+
+    pub fn refresh_names(&mut self, list: &crate::calls::DeviceList) -> bool {
+        use crate::calls::DeviceKind;
+        let mut changed = false;
+        for kind in [
+            DeviceKind::Microphone,
+            DeviceKind::Speaker,
+            DeviceKind::Camera,
+        ] {
+            let (id, saved) = self.slot(kind);
+            let Some(id) = id.as_deref() else {
+                continue;
+            };
+            let Some(label) = list.label(kind, id) else {
+                continue;
+            };
+            if saved.as_deref() != Some(label) {
+                *saved = Some(label.to_owned());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn name_lost(&self, lost: &mut [crate::calls::LostDevice]) {
+        for device in lost {
+            if self.get(device.kind) == Some(device.name.as_str())
+                && let Some(name) = self.name(device.kind)
+            {
+                device.name = name.to_owned();
+            }
+        }
+    }
 }
 
 impl Default for Settings {
@@ -602,6 +708,7 @@ impl Default for Settings {
             custom_theme: None,
             custom_theme_cache: None,
             system_theme_cache: None,
+            theme_written: Written::default(),
             zoom: 1.0,
             sidebar_width: 300.0,
             search_pane_width: 380.0,
@@ -628,11 +735,11 @@ impl Default for Settings {
             download_folder: None,
             keep_chats_archived: true,
             proxy: String::new(),
+            remembered_call_proxy: None,
             check_for_updates: true,
             download_updates_automatically: false,
             save_contacts_to_phone: true,
             voice_speed: 1.0,
-            call_audio: CallAudioSettings::default(),
             pause_other_media: true,
             pause_media_while_recording: None,
             pause_media_while_playing: None,
@@ -649,6 +756,7 @@ impl Default for Settings {
             window_y: None,
             window_maximized: false,
             gb: crate::gb::GbSettings::default(),
+            devices: DevicePreferences::default(),
         }
     }
 }
@@ -692,6 +800,37 @@ impl Settings {
         theme.map(|theme| theme.palette)
     }
 
+    /// Whether the theme in the file was chosen by something other than
+    /// ZapFast since ZapFast last wrote it. A file without the mark, from
+    /// before themes were per account, counts as chosen elsewhere.
+    pub fn theme_chosen_elsewhere(&self) -> bool {
+        self.theme_written.0.as_ref().is_none_or(|written| {
+            written.theme != self.theme || written.custom != self.custom_theme
+        })
+    }
+
+    /// The theme on screen, to be kept as an account's own.
+    pub fn account_theme(&self) -> AccountTheme {
+        AccountTheme {
+            theme: self.theme,
+            custom: self.custom_theme.clone(),
+            custom_cache: self.custom_theme_cache.clone(),
+        }
+    }
+
+    /// Shows an account's own theme. The fields here stay the theme on
+    /// screen: the lock and linking screens draw with it, and an older
+    /// release reads it. Returns whether anything changed.
+    pub fn show_account_theme(&mut self, theme: &AccountTheme) -> bool {
+        if self.account_theme() == *theme {
+            return false;
+        }
+        self.theme = theme.theme;
+        self.custom_theme = theme.custom.clone();
+        self.custom_theme_cache = theme.custom_cache.clone();
+        true
+    }
+
     /// Returns the user key, built-in key, or `None`.
     pub fn effective_giphy_key(&self) -> Option<String> {
         let own = self.giphy_key.trim();
@@ -730,6 +869,7 @@ impl Settings {
                 Ok(mut settings) => {
                     settings.migrate();
                     settings.fold_legacy_media_pause();
+                    settings.fold_legacy_call_audio(&contents);
                     if let Some(code) = settings.chat_lock_code.take() {
                         settings.set_chat_lock_code(Some(&code));
                         if let Err(error) = settings.save(path) {
@@ -778,6 +918,13 @@ impl Settings {
             fields.insert("theme".into(), serde_json::to_value(ThemeChoice::System)?);
             fields.insert("messages_theme".into(), true.into());
         }
+        if let Some(fields) = value.as_object_mut() {
+            let written = WrittenTheme {
+                theme: self.theme,
+                custom: self.custom_theme.clone(),
+            };
+            fields.insert("theme_written".into(), serde_json::to_value(written)?);
+        }
         Ok(value)
     }
 
@@ -811,6 +958,40 @@ impl Settings {
         let playing = self.pause_media_while_playing.take();
         if recording.is_some() || playing.is_some() {
             self.pause_other_media = recording.unwrap_or(true) && playing.unwrap_or(true);
+        }
+    }
+
+    fn fold_legacy_call_audio(&mut self, contents: &str) {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct LegacyCallAudio {
+            microphone: Option<String>,
+            speaker: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyCallAudioFile {
+            #[serde(default)]
+            call_audio: Option<LegacyCallAudio>,
+        }
+
+        let Ok(LegacyCallAudioFile {
+            call_audio: Some(legacy),
+        }) = serde_json::from_str::<LegacyCallAudioFile>(contents)
+        else {
+            return;
+        };
+        if self.devices.microphone.is_none()
+            && let Some(microphone) = legacy.microphone.filter(|id| !id.is_empty())
+        {
+            self.devices
+                .set(crate::calls::DeviceKind::Microphone, Some(microphone), None);
+        }
+        if self.devices.speaker.is_none()
+            && let Some(speaker) = legacy.speaker.filter(|id| !id.is_empty())
+        {
+            self.devices
+                .set(crate::calls::DeviceKind::Speaker, Some(speaker), None);
         }
     }
 
@@ -916,6 +1097,61 @@ pub struct AccountSettings {
     /// The chip the Calls page last showed, as
     /// [`crate::model::CallFilter::key`] writes it; `None` shows every call.
     pub call_filter: Option<String>,
+    /// The theme Settings > Appearance chose while this account was on
+    /// screen. `None` until the account has been shown, which then keeps
+    /// the theme on screen as its own.
+    #[serde(deserialize_with = "or_none", skip_serializing_if = "Option::is_none")]
+    pub theme: Option<AccountTheme>,
+}
+
+/// Reads a theme that may be unreadable here (a choice a newer release
+/// added, or a damaged edit) as none, so the preferences beside it in the
+/// same file (read receipts, the app lock) are never replaced by defaults.
+fn or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// What ZapFast last wrote to `settings.json`. It describes the file, not a
+/// preference, so two settings that differ only in it compare equal.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Written(#[serde(deserialize_with = "or_none")] pub(crate) Option<WrittenTheme>);
+
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Which theme ZapFast wrote to `settings.json`, kept beside it so a change
+/// made by something else can be told from one ZapFast made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WrittenTheme {
+    pub(crate) theme: ThemeChoice,
+    #[serde(default)]
+    pub(crate) custom: Option<String>,
+}
+
+/// One account's theme: a built-in choice, or a local palette with the copy
+/// of it last read, so the account looks right before the themes folder is
+/// read and after its file goes missing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountTheme {
+    pub theme: ThemeChoice,
+    /// Filename of the local JSON palette, which wins over `theme`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "fastframe_theme::read_cached_theme",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_cache: Option<crate::theme::CustomTheme>,
 }
 
 impl Default for AccountSettings {
@@ -932,6 +1168,7 @@ impl Default for AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            theme: None,
         }
     }
 }
@@ -950,6 +1187,7 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            theme: Some(settings.account_theme()),
         }
     }
 
@@ -1058,6 +1296,26 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();
         assert_eq!(Settings::load(&path).theme, ThemeChoice::Crimson);
+    }
+
+    /// Each theme's name goes through gettext as its own literal, so a
+    /// catalog can say it. No catalog translates these yet, and the template
+    /// is regenerated on main, so this file's own gettext call proves the
+    /// literal. "Messages" is the theme's own name, and stays.
+    #[test]
+    fn theme_names_are_asked_for_in_the_interface_language() {
+        const SOURCE: &str = include_str!("settings.rs");
+        for choice in ThemeChoice::ALL {
+            let shown = choice.said(crate::i18n::Locale::default());
+            assert_eq!(shown, choice.label(), "{choice:?}");
+            if *choice != ThemeChoice::Messages {
+                assert!(
+                    SOURCE.contains(&format!("gettext(locale, \"{}\")", choice.label())),
+                    "{choice:?}: {:?} is not a gettext literal",
+                    choice.label()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1298,6 +1556,300 @@ mod tests {
         assert!(!settings.enter_sends);
         assert!(settings.custom_theme_cache.is_none());
         assert_eq!(settings.custom_theme.as_deref(), Some("mine.json"));
+    }
+
+    /// Account settings from before themes were per account have none, which
+    /// the app fills with the theme on screen; an account's own theme, local
+    /// palette and its cached copy included, survives a save and a load.
+    #[test]
+    fn an_accounts_theme_round_trips_and_older_files_have_none() {
+        let older: AccountSettings = serde_json::from_str(r#"{"notifications":false}"#).unwrap();
+        assert!(!older.notifications);
+        assert!(older.theme.is_none());
+        assert!(!serde_json::to_string(&older).unwrap().contains("theme"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let theme = AccountTheme {
+            theme: ThemeChoice::Messages,
+            custom: Some("mine.json".into()),
+            custom_cache: Some(crate::theme::CustomTheme {
+                filename: "mine.json".into(),
+                palette: crate::theme::Palette::light(),
+            }),
+        };
+        let settings = AccountSettings {
+            theme: Some(theme.clone()),
+            ..AccountSettings::default()
+        };
+        settings.save(&path).unwrap();
+        assert_eq!(AccountSettings::load(&path).theme, Some(theme));
+    }
+
+    /// A theme this release cannot read (a choice a newer one added, or a
+    /// damaged edit) is dropped on its own: the privacy and lock settings
+    /// in the same file are kept.
+    #[test]
+    fn an_unreadable_theme_keeps_the_rest_of_the_file() {
+        let account: AccountSettings =
+            serde_json::from_str(r#"{"send_read_receipts": false, "theme": {"theme": "sepia"}}"#)
+                .unwrap();
+        assert!(!account.send_read_receipts);
+        assert_eq!(account.theme, None);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"app_lock_hash": "kept", "theme": "dark", "theme_written": {"theme": 7}}"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(settings.app_lock_hash.as_deref(), Some("kept"));
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+        assert!(settings.theme_chosen_elsewhere());
+    }
+
+    /// ZapFast marks the theme it writes, so a theme changed in the file by
+    /// something else (Home Manager merges declared keys into it) is told
+    /// from one ZapFast wrote, Messages included.
+    #[test]
+    fn a_theme_changed_in_the_file_is_told_from_one_zapfast_wrote() {
+        assert!(Settings::default().theme_chosen_elsewhere(), "no mark yet");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = Settings {
+            theme: ThemeChoice::Messages,
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.theme, ThemeChoice::Messages);
+        assert!(!loaded.theme_chosen_elsewhere());
+
+        let mut file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["theme"] = "dark".into();
+        file["messages_theme"] = false.into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let edited = Settings::load(&path);
+        assert_eq!(edited.theme, ThemeChoice::Dark);
+        assert!(edited.theme_chosen_elsewhere());
+
+        file["theme"] = "system".into();
+        file["messages_theme"] = true.into();
+        file["custom_theme"] = "mine.json".into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert!(Settings::load(&path).theme_chosen_elsewhere());
+    }
+
+    /// The first account, moved over from a single-account setup, keeps the
+    /// theme that setup showed, and showing it changes nothing.
+    #[test]
+    fn the_legacy_account_keeps_the_theme_on_screen() {
+        let mut settings = Settings {
+            theme: ThemeChoice::Light,
+            ..Settings::default()
+        };
+        let theme = AccountSettings::from_legacy(&settings).theme.unwrap();
+        assert_eq!(theme.theme, ThemeChoice::Light);
+        assert!(!settings.show_account_theme(&theme));
+        let dark = AccountTheme {
+            theme: ThemeChoice::Dark,
+            custom: None,
+            custom_cache: None,
+        };
+        assert!(settings.show_account_theme(&dark));
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn picked_devices_round_trip_and_older_files_keep_the_defaults() {
+        use crate::calls::DeviceKind;
+
+        let older: Settings = serde_json::from_str(r#"{"zoom": 1.0}"#).expect("parses");
+        assert_eq!(older.devices, DevicePreferences::default());
+        let written = serde_json::to_string(&Settings::default()).expect("writes");
+        assert!(
+            !written.contains("microphone"),
+            "the default writes no device ids: {written}"
+        );
+
+        let mut settings = Settings::default();
+        settings.devices.set(
+            DeviceKind::Microphone,
+            Some("alsa_input.usb-mic".into()),
+            Some("USB Microphone".into()),
+        );
+        settings.devices.set(
+            DeviceKind::Camera,
+            Some("1".into()),
+            Some("USB Webcam".into()),
+        );
+        settings.devices.set(
+            DeviceKind::Speaker,
+            Some(String::new()),
+            Some("Desk".into()),
+        );
+        assert_eq!(
+            settings.devices.get(DeviceKind::Microphone),
+            Some("alsa_input.usb-mic")
+        );
+        assert_eq!(
+            settings.devices.get(DeviceKind::Speaker),
+            None,
+            "an empty id is the default"
+        );
+        assert_eq!(settings.devices.name(DeviceKind::Speaker), None);
+        assert_eq!(
+            settings.devices.name(DeviceKind::Camera),
+            Some("USB Webcam")
+        );
+        let read: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).expect("writes"))
+                .expect("reads");
+        assert_eq!(read.devices, settings.devices);
+    }
+
+    /// A file from before names were saved has ids only: it loads, with no
+    /// names, and keeps the ids.
+    #[test]
+    fn picked_devices_from_before_names_load_with_their_ids() {
+        use crate::calls::DeviceKind;
+
+        let older: Settings = serde_json::from_str(
+            r#"{"devices": {"microphone": "alsa_input.usb-mic", "camera": "1"}}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            older.devices.get(DeviceKind::Microphone),
+            Some("alsa_input.usb-mic")
+        );
+        assert_eq!(older.devices.get(DeviceKind::Camera), Some("1"));
+        assert_eq!(older.devices.name(DeviceKind::Microphone), None);
+        assert_eq!(older.devices.name(DeviceKind::Camera), None);
+    }
+
+    /// A picked device the machine lists again takes the name it has now,
+    /// whether it had none saved or another one; one not listed keeps its own.
+    #[test]
+    fn picked_devices_take_their_current_names_when_seen_again() {
+        use crate::calls::{AudioDevice, CameraDevice, DeviceKind, DeviceList};
+
+        let mut devices = DevicePreferences {
+            microphone: Some("usb-mic".into()),
+            speaker: Some("desk".into()),
+            speaker_name: Some("Old Speakers".into()),
+            camera: Some("gone".into()),
+            camera_name: Some("USB Webcam".into()),
+            ..DevicePreferences::default()
+        };
+        let list = DeviceList {
+            microphones: vec![AudioDevice {
+                id: "usb-mic".into(),
+                label: "USB Microphone".into(),
+            }],
+            speakers: vec![AudioDevice {
+                id: "desk".into(),
+                label: "Desk Speakers".into(),
+            }],
+            cameras: vec![CameraDevice {
+                id: "0".into(),
+                label: "Integrated Camera".into(),
+            }],
+        };
+        assert!(devices.refresh_names(&list));
+        assert_eq!(devices.name(DeviceKind::Microphone), Some("USB Microphone"));
+        assert_eq!(devices.name(DeviceKind::Speaker), Some("Desk Speakers"));
+        assert_eq!(
+            devices.name(DeviceKind::Camera),
+            Some("USB Webcam"),
+            "an unplugged camera keeps its saved name"
+        );
+        assert_eq!(devices.get(DeviceKind::Camera), Some("gone"));
+        assert!(!devices.refresh_names(&list), "nothing changes twice");
+    }
+
+    /// A call names a picked device it cannot find by the saved name, not
+    /// the id; a device with no saved name, or another one, is left alone.
+    #[test]
+    fn a_lost_picked_device_is_named_by_its_saved_name() {
+        use crate::calls::{DeviceKind, LostDevice};
+
+        let devices = DevicePreferences {
+            microphone: Some("alsa_input.usb-mic".into()),
+            camera: Some("cam-1".into()),
+            camera_name: Some("USB Webcam".into()),
+            ..DevicePreferences::default()
+        };
+        let mut lost = vec![
+            LostDevice {
+                kind: DeviceKind::Camera,
+                name: "cam-1".into(),
+            },
+            LostDevice {
+                kind: DeviceKind::Microphone,
+                name: "alsa_input.usb-mic".into(),
+            },
+            LostDevice {
+                kind: DeviceKind::Speaker,
+                name: "Headset".into(),
+            },
+        ];
+        devices.name_lost(&mut lost);
+        let names: Vec<&str> = lost.iter().map(|device| device.name.as_str()).collect();
+        assert_eq!(names, ["USB Webcam", "alsa_input.usb-mic", "Headset"]);
+    }
+
+    #[test]
+    fn legacy_call_audio_migrates_into_devices_without_overwriting_explicit_entries() {
+        use crate::calls::DeviceKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        std::fs::write(
+            &path,
+            r#"{"call_audio":{"microphone":"legacy-mic","speaker":"legacy-spk"}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(
+            loaded.devices.get(DeviceKind::Microphone),
+            Some("legacy-mic")
+        );
+        assert_eq!(loaded.devices.get(DeviceKind::Speaker), Some("legacy-spk"));
+        assert_eq!(loaded.devices.get(DeviceKind::Camera), None);
+        loaded.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("call_audio").is_none());
+        assert_eq!(saved["devices"]["microphone"], "legacy-mic");
+        assert_eq!(saved["devices"]["speaker"], "legacy-spk");
+
+        std::fs::write(
+            &path,
+            r#"{
+                "call_audio":{"microphone":"old-mic","speaker":"old-spk"},
+                "devices":{"microphone":"new-mic","microphone_name":"New Mic","camera":"cam-1"}
+            }"#,
+        )
+        .unwrap();
+        let merged = Settings::load(&path);
+        assert_eq!(merged.devices.get(DeviceKind::Microphone), Some("new-mic"));
+        assert_eq!(merged.devices.name(DeviceKind::Microphone), Some("New Mic"));
+        assert_eq!(merged.devices.get(DeviceKind::Speaker), Some("old-spk"));
+        assert_eq!(merged.devices.get(DeviceKind::Camera), Some("cam-1"));
+        merged.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("call_audio").is_none());
+        assert_eq!(saved["devices"]["microphone"], "new-mic");
+        assert_eq!(saved["devices"]["speaker"], "old-spk");
+
+        std::fs::write(&path, r#"{"call_audio":{"microphone":"","speaker":""}}"#).unwrap();
+        let empty = Settings::load(&path);
+        assert_eq!(empty.devices, DevicePreferences::default());
     }
 
     #[test]

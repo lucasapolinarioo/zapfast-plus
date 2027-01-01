@@ -135,21 +135,6 @@ pub fn frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, animate: bool) -> Fra
     frame_synced(ui, path, rect, animate, None)
 }
 
-/// Resets a cached animation's playback clock back to frame 0 so replaying
-/// starts cleanly from the beginning without re-decoding from disk.
-pub fn restart(ctx: &egui::Context, path: &Path) {
-    let cache = cache_for(ctx, egui::Id::unique("default"));
-    if let Ok(mut animations) = cache.0.lock()
-        && let Some(Entry::Ready(playing)) = animations.entries.get_mut(path)
-    {
-        playing.started = Instant::now();
-        playing.animating = true;
-    }
-    ctx.request_repaint();
-}
-
-/// Returns the current frame, optionally locked to an external playback clock
-/// (such as an audio sticker's audio position) so video and audio stay in sync.
 pub fn frame_synced(
     ui: &egui::Ui,
     path: &Path,
@@ -224,10 +209,16 @@ fn frame_inner(
                     })
                     .collect();
                 let animating = complete && frames.len() > 1;
+                // Frames for a poster already playing, such as an audio
+                // sticker's whose sound started, keep its clock.
+                let started = match animations.entries.get(&arrived_path) {
+                    Some(Entry::Ready(old)) if old.animating => old.started,
+                    _ => Instant::now(),
+                };
                 Entry::Ready(Playing {
                     frames,
                     total: total.max(Duration::from_millis(50)),
-                    started: Instant::now(),
+                    started,
                     last_drawn: Instant::now(),
                     animating,
                     played_in: 0,
@@ -364,6 +355,19 @@ fn frame_inner(
     }
 }
 
+/// Starts `path` over from its first frame now, its other frames too if
+/// they are still decoding, so an audio sticker's picture keeps time with
+/// its sound.
+pub fn restart(ctx: &egui::Context, path: &Path) {
+    let cache = cache(ctx);
+    let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(Entry::Ready(playing)) = animations.entries.get_mut(path) {
+        playing.started = Instant::now();
+        playing.animating = true;
+    }
+    ctx.request_repaint();
+}
+
 /// Forgets what is known of `path`, a failure included, so the file there is
 /// decoded afresh the next time it is drawn.
 pub fn forget(ctx: &egui::Context, path: &Path) {
@@ -493,6 +497,10 @@ fn image_limits() -> image::Limits {
 
 /// Read a bounded encoded source even if its file grows while it is being read.
 fn image_source(path: &Path) -> Option<Vec<u8>> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        return (bytes.len() as u64 <= MAX_IMAGE_BYTES).then_some(bytes);
+    }
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
         return None;
@@ -535,21 +543,34 @@ fn decode_still(path: &Path) -> Option<Decoded> {
 
 /// Decodes animated GIF with the `image` crate.
 fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
-    use image::AnimationDecoder;
     if extension != "gif" {
         return decode_webp(path, limit);
     }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let frames = image::codecs::gif::GifDecoder::new(reader)
-        .ok()?
-        .into_frames();
+    decode_gif(&image_source(path)?, limit)
+}
+
+/// Decodes animated GIF within the same limits as stills and WebP. The
+/// `image` crate's GIF decoder starts without limits, and its frames are
+/// composited on a canvas of the size the file declares, so a file of a few
+/// bytes could ask for gigabytes before a single pixel was read.
+fn decode_gif(bytes: &[u8], limit: usize) -> Option<Decoded> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    decoder.set_limits(image_limits()).ok()?;
     let mut decoded = Vec::new();
-    for frame in frames.take(limit) {
+    for frame in decoder.into_frames().take(limit) {
         let frame = frame.ok()?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay = Duration::from_millis(u64::from(numerator / denominator.max(1)).max(20));
         let image = frame.into_buffer();
+        // A poster fits both sides, as an animated WebP's does.
+        let image = if limit == 1 && (image.width() > MAX_WIDTH || image.height() > MAX_WIDTH) {
+            image::DynamicImage::ImageRgba8(image)
+                .thumbnail(MAX_WIDTH, MAX_WIDTH)
+                .to_rgba8()
+        } else {
+            image
+        };
         decoded.push((to_color_image(&image), delay));
     }
     Some(Decoded { frames: decoded })
@@ -611,12 +632,83 @@ fn to_color_image(image: &image::RgbaImage) -> ColorImage {
 
 /// Decodes MP4 to scaled RGBA frames with `ffmpeg`.
 fn decode_video(path: &Path, limit: usize) -> Option<Decoded> {
-    // Decode WhatsApp's H.264 MP4s in-process and use ffmpeg for other codecs.
-    decode_mp4(path, limit).or_else(|| decode_with_ffmpeg(path, limit))
+    decode_mp4(path, limit).or_else(|| {
+        (!crate::archive::once::protected(path))
+            .then(|| decode_with_ffmpeg(path, limit))
+            .flatten()
+    })
+}
+
+/// The demuxer `ffmpeg` and `ffprobe` must read a file with, or `None` for
+/// a file they are not given. The extension comes from the sender, so the
+/// format is pinned rather than probed: a probed `.m3u8` playlist or `.sdp`
+/// would have ffmpeg fetch addresses from the network, past the proxy.
+fn ffmpeg_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        // The cache names a file without its own name by its MIME subtype,
+        // so `video/quicktime`, `video/x-m4v` and `video/x-matroska` arrive
+        // under those, and one sent as `video/3GPP` under `3gpp`.
+        "mp4" | "m4v" | "mov" | "3gp" | "3gpp" | "quicktime" | "x-m4v" => Some("mov"),
+        "webm" | "mkv" | "x-matroska" => Some("matroska"),
+        _ => None,
+    }
+}
+
+/// The size a video shows at, from ffprobe's `key=value` lines: its stored
+/// width and height, swapped when it is turned a quarter turn. ffmpeg turns
+/// the frames upright before `scale`, so sizing them from the stored axes
+/// stretched a portrait video into landscape.
+fn displayed_size(probe: &str) -> Option<(u32, u32)> {
+    let (mut width, mut height, mut rotation, mut tag) = (None, None, None, None);
+    for line in probe.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "width" => width = value.parse::<u32>().ok(),
+            "height" => height = value.parse::<u32>().ok(),
+            // The display matrix's angle, else the older `rotate` tag.
+            "rotation" => rotation = value.parse::<f64>().ok(),
+            "TAG:rotate" => tag = value.parse::<f64>().ok(),
+            _ => {}
+        }
+    }
+    let (width, height) = (width.filter(|&w| w > 0)?, height.filter(|&h| h > 0)?);
+    let quarter_turns = (rotation.or(tag).unwrap_or(0.0) / 90.0).round();
+    if quarter_turns.is_finite() && quarter_turns % 2.0 != 0.0 {
+        Some((height, width))
+    } else {
+        Some((width, height))
+    }
+}
+
+/// The size ffmpeg scales a `width` x `height` video to: at most
+/// [`MAX_WIDTH`] wide and [`MAX_IMAGE_SIDE`] tall, as decoded WebP and GIF
+/// frames are, keeping the aspect ratio, with an even height.
+fn ffmpeg_size(width: u32, height: u32) -> (u32, u32) {
+    let (width, height) = (u64::from(width.max(1)), u64::from(height.max(1)));
+    // Scale by the tighter of the two limits, never up.
+    let (numerator, denominator) =
+        if u64::from(MAX_WIDTH) * height <= u64::from(MAX_IMAGE_SIDE) * width {
+            (u64::from(MAX_WIDTH).min(width), width)
+        } else {
+            (u64::from(MAX_IMAGE_SIDE).min(height), height)
+        };
+    let out_width = (width * numerator / denominator).clamp(1, u64::from(MAX_WIDTH)) as u32;
+    let out_height =
+        ((height * numerator / denominator).clamp(2, u64::from(MAX_IMAGE_SIDE)) as u32) & !1;
+    (out_width, out_height)
 }
 
 /// Decodes an MP4 video track in-process.
 fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        let size = bytes.len() as u64;
+        return decode_mp4_from(std::io::Cursor::new(bytes), size, limit);
+    }
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     decode_mp4_from(std::io::BufReader::new(file), size, limit)
@@ -966,12 +1058,21 @@ fn decode_mp4_first_frame<R: std::io::Read + std::io::Seek>(
 
 /// Streaming MP4 poster reader: reads only the container header and first keyframe from disk.
 fn poster_mp4_file(path: &Path) -> Option<Poster> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path).ok()?;
+        let size = bytes.len() as u64;
+        return poster_mp4_from(std::io::Cursor::new(bytes), size);
+    }
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
+    poster_mp4_from(std::io::BufReader::new(file), size)
+}
+
+fn poster_mp4_from<R: std::io::Read + std::io::Seek>(reader: R, size: u64) -> Option<Poster> {
     if size == 0 {
         return None;
     }
-    let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
+    let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
     let (track_id, width, height, sps_pps, count) = {
         let track = mp4
             .tracks()
@@ -1092,7 +1193,8 @@ pub fn poster_file(path: &Path) -> Option<Poster> {
     {
         return mp4_poster;
     }
-    if crate::ffmpeg::ensure_available().is_ok()
+    if !crate::archive::once::protected(path)
+        && crate::ffmpeg::ensure_available().is_ok()
         && let Some(ff_poster) = poster_file_ffmpeg(path, mp4_poster.as_ref())
     {
         return Some(ff_poster);
@@ -1419,6 +1521,7 @@ pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
 }
 
 fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
+    let format = ffmpeg_format(path)?;
     if !ffmpeg_present() {
         return None;
     }
@@ -1426,29 +1529,33 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height",
+            "stream=width,height:stream_side_data=rotation:stream_tags=rotate",
             "-of",
-            "csv=p=0",
+            "default=noprint_wrappers=1",
         ])
         .arg(path)
         .output()
         .ok()?;
-    let dimensions = String::from_utf8_lossy(&probe.stdout);
-    let mut parts = dimensions.trim().split(',');
-    let width: u32 = parts.next()?.trim().parse().ok()?;
-    let height: u32 = parts.next()?.trim().parse().ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let out_width = width.min(MAX_WIDTH);
-    // Use even dimensions and preserve aspect ratio.
-    let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(2) & !1;
+    let (width, height) = displayed_size(&String::from_utf8_lossy(&probe.stdout))?;
+    let (out_width, out_height) = ffmpeg_size(width, height);
     let fps = 15u32;
     let mut child = crate::ffmpeg::command()
-        .args(["-v", "error", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
+            "-i",
+        ])
         .arg(path)
         .args([
             "-an",
@@ -1562,6 +1669,124 @@ mod tests {
         assert_eq!(playback.frames.len(), 2);
         assert_eq!(playback.frames[0].0.resolution(), [320, 4096]);
         assert_eq!(poster.frames[0].1, playback.frames[0].1);
+    }
+
+    fn gif_bytes(width: u32, height: u32, frames: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for index in 0..frames {
+                let shade = if index % 2 == 0 { 40 } else { 200 };
+                let frame = image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(width, height, image::Rgba([shade, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                );
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        bytes
+    }
+
+    /// A GIF of a few bytes declaring a 65535x65535 screen is refused
+    /// before its canvas (about 17 GB) is allocated.
+    #[test]
+    fn a_gif_declaring_a_huge_canvas_is_refused() {
+        let mut bytes = gif_bytes(1, 1, 2);
+        assert!(decode_gif(&bytes, MAX_FRAMES).is_some());
+        // The logical screen's width and height, little-endian, after "GIF89a".
+        bytes[6..10].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(decode_gif(&bytes, 1).is_none());
+        assert!(decode_gif(&bytes, MAX_FRAMES).is_none());
+    }
+
+    /// A tall GIF's poster fits both sides, as an animated WebP's does, and
+    /// playback keeps its resolution.
+    #[test]
+    fn tall_gif_posters_bound_both_sides() {
+        let bytes = gif_bytes(64, 2048, 2);
+        let poster = decode_gif(&bytes, 1).unwrap();
+        let size = poster.frames[0].0.resolution();
+        assert!(size.into_iter().all(|side| side <= MAX_WIDTH as usize));
+        let playback = decode_gif(&bytes, MAX_FRAMES).unwrap();
+        assert_eq!(playback.frames.len(), 2);
+        assert_eq!(playback.frames[0].0.resolution(), [64, 2048]);
+    }
+
+    /// Only video containers reach ffmpeg, each with its demuxer pinned:
+    /// a sender's `.m3u8` or `.sdp` must not make it fetch from the network.
+    #[test]
+    fn ffmpeg_reads_only_pinned_video_containers() {
+        for (name, format) in [
+            ("clip.mp4", Some("mov")),
+            ("clip.MOV", Some("mov")),
+            ("clip.3gp", Some("mov")),
+            ("clip.3gpp", Some("mov")),
+            ("clip.webm", Some("matroska")),
+            ("clip.quicktime", Some("mov")),
+            ("clip.x-m4v", Some("mov")),
+            ("clip.x-matroska", Some("matroska")),
+            ("list.m3u8", None),
+            ("session.sdp", None),
+            ("concat.ffconcat", None),
+            ("noextension", None),
+        ] {
+            assert_eq!(ffmpeg_format(Path::new(name)), format, "{name}");
+        }
+    }
+
+    /// ffmpeg turns a rotated video upright before scaling it, so its
+    /// frames are sized from the axes it shows at, not the stored ones.
+    #[test]
+    fn ffmpeg_sizes_rotated_videos_upright() {
+        let size = displayed_size;
+        assert_eq!(size("width=1920\nheight=1080\n"), Some((1920, 1080)));
+        assert_eq!(
+            size("width=1920\r\nheight=1080\r\nrotation=90\r\n"),
+            Some((1080, 1920))
+        );
+        assert_eq!(
+            size("width=1920\nheight=1080\nrotation=-90\n"),
+            Some((1080, 1920))
+        );
+        assert_eq!(
+            size("width=1920\nheight=1080\nrotation=180\n"),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            size("width=1920\nheight=1080\nTAG:rotate=270\n"),
+            Some((1080, 1920))
+        );
+        // The display matrix wins over a stale tag.
+        assert_eq!(
+            size("width=1920\nheight=1080\nTAG:rotate=90\nrotation=0\n"),
+            Some((1920, 1080))
+        );
+        assert_eq!(size("width=1920\n"), None);
+        assert_eq!(size("width=0\nheight=1080\n"), None);
+        assert_eq!(
+            size("width=1920\nheight=1080\nrotation=NaN\n"),
+            Some((1920, 1080))
+        );
+        // A portrait video recorded on its side fits the box upright.
+        let (width, height) = displayed_size("width=1920\nheight=1080\nrotation=-90\n").unwrap();
+        assert_eq!(ffmpeg_size(width, height), (320, 568));
+    }
+
+    /// ffmpeg's frames fit the same box as WebP and GIF frames, whatever
+    /// shape the sender's video claims.
+    #[test]
+    fn ffmpeg_frames_fit_both_sides() {
+        assert_eq!(ffmpeg_size(1280, 720), (320, 180));
+        assert_eq!(ffmpeg_size(200, 101), (200, 100));
+        let (width, height) = ffmpeg_size(320, 100_000);
+        assert!(height <= MAX_IMAGE_SIDE && height % 2 == 0, "{height}");
+        assert!((1..=MAX_WIDTH).contains(&width));
+        let (width, height) = ffmpeg_size(100_000, 1);
+        assert_eq!((width, height), (MAX_WIDTH, 2));
+        let (width, height) = ffmpeg_size(u32::MAX, u32::MAX);
+        assert!(width <= MAX_WIDTH && height <= MAX_IMAGE_SIDE);
     }
 
     /// JPEG orientation rotates the poster's pixels, not just its reported dimensions.
@@ -2607,6 +2832,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An audio sticker's sound can start over its poster. The other frames
+    /// arrive later and must pick up where the sound already is.
+    #[test]
+    fn frames_arriving_after_a_restart_keep_time_from_the_restart() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("sounding.webp");
+        let still = |color| ColorImage::new([1, 1], vec![color]);
+        let deliver = |frames, complete| {
+            let delivery = (path.clone(), Some(Decoded { frames }), complete);
+            inbox(&ctx).0.lock().unwrap().push(delivery);
+        };
+        let draw = |animate| {
+            let mut shown = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(200.0, 200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(50.0, 50.0), egui::Sense::hover());
+                    if let Frame::Ready(texture) = frame(ui, &path, rect, animate) {
+                        shown = Some(texture.id());
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            shown
+        };
+        deliver(
+            vec![(still(egui::Color32::WHITE), Duration::from_millis(50))],
+            false,
+        );
+        assert!(draw(false).is_some(), "the poster is resident");
+        restart(&ctx, &path);
+        std::thread::sleep(Duration::from_millis(100));
+        deliver(
+            vec![
+                (still(egui::Color32::WHITE), Duration::from_millis(50)),
+                (still(egui::Color32::BLACK), Duration::from_secs(60)),
+            ],
+            true,
+        );
+        let shown = draw(true);
+        let second = match cache(&ctx).0.lock().unwrap().entries.get(&path) {
+            Some(Entry::Ready(playing)) => playing.frames[1].0.id(),
+            _ => panic!("the animation is resident"),
+        };
+        assert_eq!(shown, Some(second), "the picture keeps time with the sound");
+    }
+
     #[test]
     fn a_sibling_drawn_in_the_same_pass_survives_the_sweep() {
         // Two paused animations that are both on screen and both past `IDLE`,
@@ -2864,6 +3143,25 @@ Input #0, mov,mp4, from 'phone.mov':
             poster.seconds
         );
         assert!(poster.picture.is_some());
+    }
+
+    #[test]
+    fn poster_mp4_from_decodes_in_memory_cursor_matching_file_reader() {
+        let sample = include_bytes!("../tests/fixtures/video/sample.mp4");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sample.mp4");
+        std::fs::write(&path, sample).expect("write sample");
+
+        let from_file = poster_mp4_file(&path).expect("file poster");
+        let from_cursor = poster_mp4_from(std::io::Cursor::new(sample), sample.len() as u64)
+            .expect("cursor poster");
+        assert_eq!(from_cursor.width, from_file.width);
+        assert_eq!(from_cursor.height, from_file.height);
+        assert_eq!(from_cursor.seconds, from_file.seconds);
+        assert_eq!(
+            from_cursor.picture.as_ref().map(|p| p.dimensions()),
+            from_file.picture.as_ref().map(|p| p.dimensions())
+        );
     }
 }
 

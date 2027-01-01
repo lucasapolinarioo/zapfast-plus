@@ -9,22 +9,7 @@ use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::{Action, Chat, CommunityInfo, CommunitySubgroup};
 use crate::theme::{self, Icon, Palette};
 
-mod row_layout {
-    /// The avatar's side, and its centre's distance from the row's left.
-    pub const AVATAR: f32 = 48.0;
-    pub const AVATAR_CENTER: f32 = 38.0;
-    /// Where the name and the line under it start.
-    pub const TEXT_LEFT: f32 = 76.0;
-    /// The room right of the time and the badges.
-    pub const RIGHT_INSET: f32 = 14.0;
-    /// The top of the name, and of the line under it.
-    pub const NAME_TOP: f32 = 14.0;
-    pub const LINE_TOP: f32 = 38.0;
-    /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.5;
-    pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 11.5;
-}
+use super::chats::row_layout;
 use super::focus::{Stop, TabStop};
 use super::widgets;
 
@@ -102,12 +87,6 @@ pub fn chat_badge(app: &App, chat: &Chat) -> Option<(String, Color32)> {
     } else {
         app.community_of_chat(chat)
             .map(|community| (community.name.clone(), COMMUNITY_COLOR))
-            .or_else(|| {
-                chat.community_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .map(|name| (name, COMMUNITY_COLOR))
-            })
     }
 }
 
@@ -156,6 +135,14 @@ pub fn paint_card_badge(
         pos2(pill.left() + PAD, pill.center().y - text.size().y / 2.0),
         palette.text,
     );
+    if text.is_elided() {
+        let id = ui.scope_id().with((
+            "community-badge",
+            pill.left().to_bits(),
+            pill.top().to_bits(),
+        ));
+        ui.interact(pill, id, Sense::hover()).on_hover_text(name);
+    }
     width
 }
 
@@ -1299,16 +1286,16 @@ mod tests {
         }];
 
         let mut parent = Chat::new("comm@g.us".into(), "Rust Berlin Community".into());
-        parent.is_community = true;
+        parent.is_parent_group = true;
         parent.last_activity = 300;
 
         let mut announce = Chat::new("announce@g.us".into(), "Rust Berlin Community".into());
-        announce.community_parent = Some("comm@g.us".into());
-        announce.is_community_announce = true;
+        announce.parent_group_jid = Some("comm@g.us".into());
+        announce.is_default_sub_group = true;
         announce.last_activity = 200;
 
         let mut sub1 = Chat::new("sub1@g.us".into(), "Rust Berlin".into());
-        sub1.community_parent = Some("comm@g.us".into());
+        sub1.parent_group_jid = Some("comm@g.us".into());
         sub1.last_activity = 100;
 
         app.chats = vec![parent.clone(), announce.clone(), sub1.clone()];
@@ -1399,7 +1386,7 @@ mod tests {
         app.communities = vec![community.clone()];
 
         let mut ann = Chat::new("ann@g.us".into(), "Announcements".into());
-        ann.is_community_announce = true;
+        ann.is_default_sub_group = true;
         ann.read_only = true;
 
         let mut locked = Chat::new("locked@g.us".into(), "Secret Subgroup".into());
@@ -1430,7 +1417,7 @@ mod tests {
 
         // Community parent containers can never be sent to or opened as conversations.
         let mut parent = Chat::new("comm@g.us".into(), "Community".into());
-        parent.is_community = true;
+        parent.is_parent_group = true;
         assert!(!parent.can_send());
         app.chats.push(parent);
 
@@ -1488,5 +1475,70 @@ mod tests {
             crate::ui::focus::control(&ctx, Stop::CommunityBack).is_some(),
             "the community overview must offer a Back control"
         );
+    }
+
+    #[test]
+    fn truncated_card_badge_registers_a_hover_target_for_ltr_and_rtl() {
+        for (name, max_width, expect_hover) in [
+            (
+                "Koordinasi HMIF Institut Teknologi Bandung 2026",
+                96.0,
+                true,
+            ),
+            ("مجتمع مطوري التطبيقات العربية السريعة جداً", 96.0, true),
+            ("Short", 160.0, false),
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let palette = Palette::dark();
+            let run = |pointer: Option<egui::Pos2>| {
+                let events = pointer
+                    .map(|pos| vec![egui::Event::PointerMoved(pos)])
+                    .unwrap_or_default();
+                let mut badge_width = 0.0;
+                let mut badge_id = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(320.0, 120.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            badge_width = paint_card_badge(
+                                ui,
+                                &palette,
+                                name,
+                                palette.accent,
+                                max_width,
+                                280.0,
+                                40.0,
+                            );
+                            let pill_left = 280.0 - badge_width;
+                            let pill_top: f32 = 40.0 - 9.0;
+                            badge_id = Some(ui.scope_id().with((
+                                "community-badge",
+                                pill_left.to_bits(),
+                                pill_top.to_bits(),
+                            )));
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+                (badge_width, badge_id.expect("badge id"))
+            };
+            let (badge_width, _) = run(None);
+            let center = pos2(280.0 - badge_width / 2.0, 40.0);
+            let (_, badge_id) = run(Some(center));
+            let response = ctx.read_response(badge_id);
+            assert_eq!(
+                response.as_ref().is_some_and(egui::Response::hovered),
+                expect_hover,
+                "unexpected hover registration for {name:?}"
+            );
+        }
     }
 }

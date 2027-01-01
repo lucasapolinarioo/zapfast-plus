@@ -18,6 +18,10 @@ pub fn protocol_summary(message: &str) -> Cow<'static, str> {
         summary
     } else if let Some(summary) = receive_summary(message) {
         summary
+    } else if let Some(summary) = decrypt_summary(message) {
+        summary.into()
+    } else if let Some(summary) = mlow_summary(message) {
+        summary
     } else {
         "protocol diagnostic (private details omitted)".into()
     }
@@ -170,6 +174,92 @@ fn receive_summary(message: &str) -> Option<Cow<'static, str>> {
     .map(|(_, summary)| summary.into())
 }
 
+/// Names why a message could not be opened, and whether another copy was asked
+/// for. The library's lines carry ids and message references, so only the
+/// fixed phrase in each is matched and nothing of the line is kept.
+fn decrypt_summary(message: &str) -> Option<&'static str> {
+    [
+        (
+            "MAC verification failed",
+            "could not decrypt a message (MAC mismatch)",
+        ),
+        (
+            "Received message from untrusted identity: ",
+            "a sender's security key changed",
+        ),
+        (
+            "No session found for ",
+            "could not decrypt a message (no session)",
+        ),
+        (
+            " due to InvalidPreKeyId",
+            "could not decrypt a message (unknown prekey)",
+        ),
+        (
+            "Companion prekey message with an unverifiable ADV identity",
+            "could not verify a sender's linked device",
+        ),
+        (
+            "High retry count (",
+            "a message still cannot be decrypted after several retries",
+        ),
+        (
+            "Failed to send retry receipt for message ",
+            "could not ask the sender for a message again",
+        ),
+        (
+            "Sending PDO placeholder resend request for message ",
+            "asked the phone for a message that could not be decrypted",
+        ),
+        (
+            "Failed to send PDO request for message ",
+            "could not ask the phone for a message",
+        ),
+        (
+            "PDO response WebMessageInfo missing message content",
+            "the phone answered without the message",
+        ),
+        (
+            "Dispatching PDO-recovered message ",
+            "the phone sent a message that could not be decrypted",
+        ),
+        (
+            "Key bundle present but rejected for ",
+            "a device's new keys were rejected; message not sent again",
+        ),
+    ]
+    .into_iter()
+    .find(|(phrase, _)| message.contains(phrase))
+    .map(|(_, summary)| summary)
+}
+
+/// Names what the peer's voice codec changed to when the MLow decoder starts dropping its frames:
+/// the frame's count, which of the decoder's three limits it broke, the value, and its TOC byte.
+/// The peer's audio is silent from there on, and that dimension is what an upstream report needs.
+fn mlow_summary(message: &str) -> Option<Cow<'static, str>> {
+    let rest = message.strip_prefix("mlow: dropping out-of-operating-point frame #")?;
+    let (count, rest) = leading_number(rest)?;
+    let rest = rest.strip_prefix(" (")?;
+    let (dimension, rest) = ["rate", "low_rate", "frame_ms"]
+        .into_iter()
+        .find_map(|name| Some((name, rest.strip_prefix(name)?.strip_prefix('=')?)))?;
+    let (value, rest) = leading_number(rest)?;
+    // Exactly two hex digits closing the parenthesis, or the line is not the one recognised.
+    let rest = rest.strip_prefix(", TOC 0x")?;
+    let (toc, rest) = (rest.get(..2)?, rest.get(2..)?);
+    if !toc.bytes().all(|byte| byte.is_ascii_hexdigit()) || !rest.starts_with(')') {
+        return None;
+    }
+    let toc = u8::from_str_radix(toc, 16).ok()?;
+    Some(
+        format!(
+            "MLow frame #{count} dropped outside the decoder's operating point \
+             ({dimension}={value}, TOC 0x{toc:02x}); the peer's audio is silent while this lasts"
+        )
+        .into(),
+    )
+}
+
 /// The decimal number `text` starts with, rebuilt from its digits, and what
 /// follows it.
 fn leading_number(text: &str) -> Option<(u64, &str)> {
@@ -289,6 +379,63 @@ pub fn is_protocol_target(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decrypt_failure_names_its_kind_and_nothing_else() {
+        for (message, summary) in [
+            (
+                "MAC verification failed",
+                "could not decrypt a message (MAC mismatch)",
+            ),
+            (
+                "[msg:3EB0PRIVATE] No session found for msg message from 15550002222@s.whatsapp.net. \
+                 Sending retry receipt to request session establishment.",
+                "could not decrypt a message (no session)",
+            ),
+            (
+                "[msg:3EB0PRIVATE] Decryption failed for pkmsg message from 100000000001@lid \
+                 due to InvalidPreKeyId. ",
+                "could not decrypt a message (unknown prekey)",
+            ),
+            (
+                "Sending PDO placeholder resend request for message 3EB0PRIVATE from \
+                 100000000001@lid in 100000000001@lid to 15550001111@s.whatsapp.net",
+                "asked the phone for a message that could not be decrypted",
+            ),
+            (
+                "Dispatching PDO-recovered message 3EB0PRIVATE from 100000000001@lid via phone \
+                 (request_id=PRIVATE)",
+                "the phone sent a message that could not be decrypted",
+            ),
+        ] {
+            assert_eq!(protocol_summary(message), summary);
+        }
+    }
+
+    #[test]
+    fn an_mlow_frame_outside_the_operating_point_keeps_only_what_names_it() {
+        let message = "mlow: dropping out-of-operating-point frame #100 (low_rate=1, TOC 0x5c); \
+                       the decoder runs 16kHz / low_rate=0 / 20-120ms";
+        assert_eq!(
+            protocol_summary(message),
+            "MLow frame #100 dropped outside the decoder's operating point (low_rate=1, \
+             TOC 0x5c); the peer's audio is silent while this lasts"
+        );
+        for unknown in [
+            "mlow: dropping out-of-operating-point frame #1 (jid=12345, TOC 0x5c)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=abc, TOC 0x5c)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0xzz)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c0)",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c",
+            "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x+5)",
+        ] {
+            assert_eq!(
+                protocol_summary(unknown),
+                "protocol diagnostic (private details omitted)",
+                "{unknown}"
+            );
+        }
+    }
 
     const SW: &str = "https://web.whatsapp.com/sw.js";
 

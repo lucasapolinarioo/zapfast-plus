@@ -17,6 +17,7 @@ pub mod backend;
 pub mod bidi;
 pub mod block_detect;
 pub mod blocking;
+pub mod bounded_image;
 pub mod browser;
 pub mod call_audio;
 pub mod call_diag;
@@ -38,6 +39,7 @@ pub(crate) mod hyprland;
 pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
+pub mod ime;
 pub mod keep_awake;
 pub mod lottie;
 #[cfg(target_os = "macos")]

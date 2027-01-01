@@ -24,6 +24,8 @@ pub mod locations;
 pub mod lock;
 pub mod lock_widgets;
 pub mod login;
+pub mod look;
+pub mod menu;
 pub mod message_info;
 pub mod new_group;
 pub(crate) mod overlay;
@@ -33,6 +35,8 @@ pub mod polls;
 pub mod rail;
 pub mod settings;
 pub mod update;
+pub mod updates;
+mod viewfinder;
 mod voice_bar;
 pub mod widgets;
 
@@ -72,6 +76,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && app.recording.is_none()
         && app.image_preview.is_none()
         && app.picture_edit.is_none()
+        && app.camera.is_none()
         && app.sticker_view.is_none()
         && app.emoji_start.is_none()
         && app.mention_start.is_none()
@@ -125,6 +130,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     image_preview::show_sticker(app, ctx);
     call::show(app, ctx);
     image_editor::show(app, ctx);
+    viewfinder::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);
     update::show(app, ctx);
@@ -141,8 +147,9 @@ fn list_pane_only(app: &App) -> bool {
     match app.page {
         Page::Chats => app.current_chat().is_none(),
         Page::Calls => app.current_chat().is_none() || !app.call_picked(),
+        Page::Updates => app.status_viewer.is_none() && !app.status_composing,
         Page::Communities => app.current_chat().is_none() && app.selected_community.is_none(),
-        Page::Status | Page::Settings | Page::Wallpaper => false,
+        Page::Settings | Page::Wallpaper => false,
     }
 }
 
@@ -167,7 +174,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     // full list pane: only the chats collapse into the rail's avatars.
     let full_list = app.page == Page::Settings
         || app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Status | Page::Communities);
+        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     let mut list_width = chats::compact_width(ui.ctx());
     if full_list {
         list_width += app.settings.sidebar_width;
@@ -177,9 +184,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
     if macos_title_strip(app, ui.ctx()) {
         title_strip(app, ui);
     }
-    if app.page == Page::Status {
-        rail::show(app, ui, false);
-    } else if !narrow(ui.ctx()) && !crowded {
+    if !narrow(ui.ctx()) && !crowded {
         rail::show(app, ui, !full_list);
         if full_list {
             if app.page == Page::Settings {
@@ -202,7 +207,6 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 egui::Rect::from_min_size(top.min, vec2(top.width(), theme::TOP_BAR_HEIGHT)),
             );
             match app.page {
-                Page::Status => gb::show_statuses(app, ui),
                 Page::Settings => settings::show(app, ui),
                 Page::Chats => conversation::show(app, ui),
                 // The open chat stays beside the call history.
@@ -210,6 +214,10 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                 Page::Calls => {
                     banner(app, ui);
                     calls::show(app, ui);
+                }
+                Page::Updates => {
+                    banner(app, ui);
+                    updates::show(app, ui);
                 }
                 Page::Communities if app.current_chat().is_some() => conversation::show(app, ui),
                 Page::Communities => {
@@ -338,13 +346,18 @@ pub(crate) fn narrow(ctx: &egui::Context) -> bool {
 
 fn central_background(app: &App) -> egui::Color32 {
     // The Calls tab shows the open chat beside its history, or its own pane.
-    let conversation = app.page == Page::Chats
-        || (matches!(app.page, Page::Calls | Page::Communities) && app.current_chat().is_some());
-    if conversation && app.palette.vibrant() {
+    let chats = app.page == Page::Chats;
+    let conversation = app.current_chat().is_some()
+        && matches!(app.page, Page::Chats | Page::Calls | Page::Communities);
+    if (conversation || chats) && app.palette.vibrant() {
         // The conversation paints its own translucent background.
         egui::Color32::TRANSPARENT
     } else if conversation {
         app.settings.wallpaper_background(&app.palette)
+    } else if chats {
+        // No chat is open: the theme's own chat colour, not a wallpaper
+        // colour picked for conversations (#829).
+        app.palette.chat
     } else {
         app.palette.panel
     }
@@ -896,7 +909,7 @@ pub fn macos_title_strip(app: &App, ctx: &egui::Context) -> bool {
         return false;
     }
     let full_list = app.sidebar_mode() == SidebarDisplayMode::Expanded
-        || matches!(app.page, Page::Calls | Page::Status | Page::Communities);
+        || matches!(app.page, Page::Calls | Page::Updates | Page::Communities);
     // The info panel can push the rail aside, as `main_view` decides.
     let crowded = app.info_visible()
         && ctx.content_rect().width() - chats::compact_width(ctx)
@@ -1089,6 +1102,36 @@ mod idle_tests {
                 1.0,
                 egui::Color32::from_rgba_unmultiplied(233, 237, 239, 32)
             )
+        );
+    }
+
+    /// With no chat open the pane follows the theme, even when a fixed
+    /// wallpaper colour is chosen for conversations (#829).
+    #[test]
+    fn the_pane_without_a_chat_follows_the_theme() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = crate::settings::Settings {
+            wallpaper_color: crate::settings::WallpaperColor::Beige,
+            dark_wallpaper_color: crate::settings::WallpaperColor::Nordic,
+            ..Default::default()
+        };
+        let mut app = App::headless(crate::paths::AppDirs::under(root.path()), settings).0;
+        app.page = Page::Chats;
+        for palette in [
+            crate::theme::Palette::light(),
+            crate::theme::Palette::dark(),
+        ] {
+            app.palette = palette;
+            assert_eq!(central_background(&app), app.palette.chat);
+            assert_eq!(central_frame(&app).fill, app.palette.chat);
+        }
+        let chat = crate::model::Chat::new("test-chat".into(), "Test".into());
+        app.open_chat = Some(chat.id.clone());
+        app.chats.push(chat);
+        assert_eq!(
+            central_background(&app),
+            crate::settings::WallpaperColor::Nordic.color32(&app.palette),
+            "an open chat keeps its wallpaper colour"
         );
     }
 

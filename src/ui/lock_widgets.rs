@@ -50,7 +50,9 @@ pub fn show_method_selector(
                 let label = gettext(locale, method.label());
                 let font = theme::medium(13.0);
                 let color = if active { palette.accent } else { palette.text };
-                let galley = theme::button_label(ui, &label, font, color);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.as_ref().to_owned(), font, color);
                 let padding = vec2(12.0, 7.0);
                 let size = galley.size() + padding * 2.0;
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -125,7 +127,7 @@ pub fn show_pin_pad(
             let count_label = format!("{} / {}", digits.len(), MAX_PIN_DIGITS);
             dots_response.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::Role::TextInput,
+                    egui::Role::PasswordInput,
                     enabled && ui.is_enabled(),
                     format!("{}: {count_label}", gettext(locale, "PIN")),
                 )
@@ -429,13 +431,17 @@ fn pin_key_button(
             PinKey::Digit(ch) => {
                 let mut buf = [0u8; 4];
                 let label = ch.encode_utf8(&mut buf);
-                let galley = theme::button_label(ui, label, theme::semibold(17.0), fg);
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(label.to_owned(), theme::semibold(17.0), fg);
                 let pos = rect.center() - galley.size() / 2.0;
                 ui.painter().galley(pos, galley, fg);
             }
             PinKey::Clear => {
                 let text = gettext(locale, "Clear");
-                let galley = theme::button_label(ui, &text, theme::medium(12.5), fg);
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(text.as_ref().to_owned(), theme::medium(12.5), fg);
                 let pos = rect.center() - galley.size() / 2.0;
                 ui.painter().galley(pos, galley, fg);
             }

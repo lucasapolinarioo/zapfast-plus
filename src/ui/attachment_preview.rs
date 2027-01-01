@@ -51,6 +51,12 @@ fn is_media_file(path: &std::path::Path) -> bool {
     Pending::is_picture_file(path) || crate::backend::status_publisher::is_video_path(path)
 }
 
+#[derive(Clone)]
+struct CachedFilePreview {
+    image: std::sync::Arc<egui::ColorImage>,
+    texture: egui::TextureHandle,
+}
+
 /// Reuses one bounded preview texture for a pasted picture or staged photo file,
 /// in its tile and on the stage, avoiding decoding 90 full-resolution bitmaps on
 /// the UI thread.
@@ -88,25 +94,39 @@ fn image(ui: &egui::Ui, staged: &mut Staged) -> Option<egui::Image<'static>> {
             Some(egui::Image::from_texture(handle))
         }
         Pending::File(path) if Pending::is_picture_file(path) => {
+            let key = egui::Id::unique(("pending-file-preview", staged.id));
             if let Some(preview) = &staged.preview {
-                let key = egui::Id::unique(("pending-file-preview", staged.id));
                 let handle = ui
                     .ctx()
-                    .data(|data| data.get_temp::<egui::TextureHandle>(key))
+                    .data(|data| data.get_temp::<CachedFilePreview>(key))
+                    .filter(|cached| std::sync::Arc::ptr_eq(&cached.image, preview))
+                    .map(|cached| cached.texture)
                     .unwrap_or_else(|| {
-                        let tex = ui.ctx().load_texture(
+                        let texture = ui.ctx().load_texture(
                             format!("pending-file-preview-{}", staged.id),
                             std::sync::Arc::clone(preview),
                             egui::TextureOptions::LINEAR,
                         );
-                        ui.ctx().data_mut(|data| data.insert_temp(key, tex.clone()));
-                        tex
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                key,
+                                CachedFilePreview {
+                                    image: std::sync::Arc::clone(preview),
+                                    texture: texture.clone(),
+                                },
+                            )
+                        });
+                        texture
                     });
                 Some(egui::Image::from_texture(&handle))
-            } else if cfg!(test) {
-                Some(widgets::file_image(ui, path))
             } else {
-                None
+                ui.ctx()
+                    .data_mut(|data| data.remove::<CachedFilePreview>(key));
+                if cfg!(test) {
+                    Some(widgets::file_image(ui, path))
+                } else {
+                    None
+                }
             }
         }
         _ => None,
@@ -202,7 +222,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                     palette.accent,
                     palette.accent_hover,
                     palette.on_accent,
-                    "Send",
+                    crate::i18n::gettext(app.locale, "Send").as_ref(),
                 )
                 .tab_stop(Stop::Send)
                 .clicked();
@@ -645,7 +665,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         locale,
                         accent: palette.accent,
                         expanded: true,
-                        show_window_button: false,
+                        window: false,
                     },
                     &video_key,
                     vpath,
@@ -691,10 +711,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else if matches!(item.item, Pending::Picture { .. })
             || matches!(&item.item, Pending::File(path) if Pending::is_picture_file(path))
         {
-            ui.put(
-                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
-                egui::Spinner::new(),
-            );
+            theme::paint_spinner(ui, rect, 24.0, palette.secondary);
         } else {
             let mut body = ui.new_child(
                 egui::UiBuilder::new()
@@ -866,5 +883,64 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(loaded, "bounded file preview should produce a texture");
+    }
+
+    #[test]
+    fn staged_file_preview_refreshes_texture_when_preview_changes_for_same_id() {
+        let ctx = egui::Context::default();
+        let mut staged = Staged {
+            id: 99,
+            item: Pending::File(std::path::PathBuf::from("/tmp/edited-photo.jpg")),
+            preview: Some(std::sync::Arc::new(egui::ColorImage::filled(
+                [64, 48],
+                egui::Color32::RED,
+            ))),
+        };
+
+        let render = |staged: &mut Staged| {
+            let mut resolved = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let img = image(ui, staged).expect("preview image");
+                let poll = img
+                    .load_for_size(ui.ctx(), Vec2::splat(64.0))
+                    .expect("texture ready");
+                if let egui::load::TexturePoll::Ready { texture } = poll {
+                    resolved = Some(texture);
+                }
+            });
+            let set_ids: Vec<_> = output.textures_delta.set.keys().copied().collect();
+            output.textures_delta.clear();
+            (resolved.expect("sized texture"), set_ids)
+        };
+
+        let (first, _) = render(&mut staged);
+        assert_eq!(first.size, vec2(64.0, 48.0));
+
+        let (cached, _) = render(&mut staged);
+        assert_eq!(cached.id, first.id);
+
+        staged.preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [32, 16],
+            egui::Color32::GREEN,
+        )));
+        let (refreshed, set_ids) = render(&mut staged);
+        assert_ne!(refreshed.id, first.id);
+        assert_eq!(refreshed.size, vec2(32.0, 16.0));
+        assert!(set_ids.contains(&refreshed.id));
+
+        staged.preview = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = image(ui, &mut staged);
+        });
+        output.textures_delta.clear();
+
+        staged.preview = Some(std::sync::Arc::new(egui::ColorImage::filled(
+            [20, 20],
+            egui::Color32::BLUE,
+        )));
+        let (after_clear, set_ids) = render(&mut staged);
+        assert_ne!(after_clear.id, refreshed.id);
+        assert_eq!(after_clear.size, vec2(20.0, 20.0));
+        assert!(set_ids.contains(&after_clear.id));
     }
 }

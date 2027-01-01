@@ -98,8 +98,8 @@ msgid ""
 "If you can restore the original keyring instead, choose Cancel and Try "
 "again: nothing is lost that way."
 msgstr ""
-"Se em vez disso você puder restaurar o chaveiro original, escolha Cancelar e "
-"depois “Try again”: assim nada se perde."
+"Se puder restaurar o chaveiro original, escolha Cancelar e Tentar novamente: "
+"nada será perdido."
 
 #: src/ui/dialogs.rs:1461
 msgid ""
@@ -115,8 +115,8 @@ msgid ""
 "Everyone in this chat will see \"This message was deleted\" instead. It "
 "cannot be undone."
 msgstr ""
-"Todas as pessoas neste chat vão ver \"Esta mensagem foi apagada\" no lugar "
-"dela. Isso não pode ser desfeito."
+"Todos nesta conversa verão \"Esta mensagem foi apagada\" no lugar dela. Isso "
+"não pode ser desfeito."
 
 #: src/ui/dialogs.rs:1463
 msgid ""
@@ -4171,9 +4171,6 @@ msgstr "Selecione um contato à esquerda para ver os status anonimamente"
 msgid "Publish"
 msgstr "Publicar"
 
-msgid "Pause"
-msgstr "Pausar"
-
 msgid "Resume"
 msgstr "Continuar"
 
@@ -5886,12 +5883,6 @@ msgstr "Branco"
 msgid "Black"
 msgstr "Preto"
 
-msgid "A native WhatsApp client written in Rust with egui. It connects through whatsapp-rust. Messages are end-to-end encrypted on this device."
-msgstr "Um cliente nativo do WhatsApp escrito em Rust com egui. Conecta-se via whatsapp-rust. As mensagens são criptografadas de ponta a ponta neste dispositivo."
-
-msgid "After one notification, a chat stays quiet for 10 minutes. Opening the chat resets this. In groups, mentions and replies to you still notify."
-msgstr "Após uma notificação, a conversa fica silenciosa por 10 minutos. Abrir a conversa reinicia esse tempo. Em grupos, menções e respostas para você continuam notificando."
-
 msgid "Audio sticker"
 msgstr "Figurinha com áudio"
 
@@ -5907,12 +5898,6 @@ msgstr "Bloquear contato?"
 msgid "Block {name}? You will no longer receive their direct messages or calls. This keeps your chat history."
 msgstr "Bloquear {name}? Você não receberá mais mensagens diretas nem chamadas dessa pessoa. O histórico da conversa será mantido."
 
-msgid "Call one person by voice or video, or choose a call in the list to see it."
-msgstr "Ligue para alguém por voz ou vídeo, ou escolha uma chamada na lista para vê-la."
-
-msgid "Calls from your phone's call log and the ones you make here appear here."
-msgstr "As chamadas do registro do seu celular e as que você fizer aqui aparecem nesta lista."
-
 msgid "Connect to WhatsApp to block or unblock contacts."
 msgstr "Conecte-se ao WhatsApp para bloquear ou desbloquear contatos."
 
@@ -5921,33 +5906,6 @@ msgstr "Não foi possível alterar o bloqueio deste contato. Tente novamente ou 
 
 msgid "Could not load blocked contacts."
 msgstr "Não foi possível carregar os contatos bloqueados."
-
-msgid "Could not load your account privacy. Trying again when ZapFast reconnects."
-msgstr "Não foi possível carregar a privacidade da sua conta. Tentando novamente quando o ZapFast reconectar."
-
-msgid "Draw ZapFast's own title bar and window buttons instead of the desktop's."
-msgstr "Desenha a barra de título e os botões de janela próprios do ZapFast em vez dos do sistema."
-
-msgid "Enter a phone number with its country code, using only digits, spaces, hyphens and brackets"
-msgstr "Digite um número de telefone com o código do país, usando apenas dígitos, espaços, hífens e parênteses"
-
-msgid "Enter a phone number with its country code. Add a name to save the contact, or leave it blank to message the number without saving it. WhatsApp uses the first name as the display name."
-msgstr "Digite um número de telefone com o código do país. Adicione um nome para salvar o contato ou deixe em branco para enviar mensagem sem salvar. O WhatsApp usa o primeiro nome como nome de exibição."
-
-msgid "Enter sends · Shift+Enter for a new line · *bold* _italic_ ~strike~ · Ctrl+V pastes a picture"
-msgstr "Enter envia · Shift+Enter quebra linha · *negrito* _itálico_ ~tachado~ · Ctrl+V cola imagem"
-
-msgid "Enter the WhatsApp phone number with its country code. Do not include a plus sign or leading zero. You will get a code to enter on the phone."
-msgstr "Digite o número de telefone do WhatsApp com o código do país. Não inclua o sinal de mais (+) nem zero à esquerda. Você receberá um código para digitar no celular."
-
-msgid "Enter your local ZapFast code. Leaving the Locked tab or closing the window locks it again."
-msgstr "Digite seu código local do ZapFast. Sair da aba Trancadas ou fechar a janela tranca tudo novamente."
-
-msgid "Everyone in this chat will see \"This message was deleted\" in place of the selected message. This cannot be undone."
-msgstr "Todos nesta conversa verão \"Esta mensagem foi apagada\" no lugar da mensagem selecionada. Isso não pode ser desfeito."
-
-msgid "Everyone in this chat will see \"This message was deleted\" instead. It cannot be undone."
-msgstr "Todos nesta conversa verão \"Esta mensagem foi apagada\" no lugar dela. Isso não pode ser desfeito."
 
 msgid "Export chat"
 msgstr "Exportar conversa"
@@ -5961,14 +5919,8 @@ msgstr "Exportando…"
 msgid "Export…"
 msgstr "Exportar…"
 
-msgid "If you can restore the original keyring instead, choose Cancel and Try again: nothing is lost that way."
-msgstr "Se puder restaurar o chaveiro original, escolha Cancelar e Tentar novamente: nada será perdido."
-
 msgid "Include downloaded attachments (ZIP)"
 msgstr "Incluir anexos baixados (ZIP)"
-
-msgid "Labels stay on this computer. They do not reach your phone or anyone you chat with."
-msgstr "As etiquetas ficam apenas neste computador. Elas não vão para o celular nem para os contatos."
 
 msgid "Linux · Portable (.tar.gz, {arch})"
 msgstr "Linux · Portátil (.tar.gz, {arch})"
@@ -5982,74 +5934,17 @@ msgstr "Nova versão do ZapFast Plus ({version}) disponível"
 msgid "No blocked contacts"
 msgstr "Nenhum contato bloqueado"
 
-msgid "No labels yet. Create one above, then add chats to it from their right-click menu."
-msgstr "Nenhuma etiqueta ainda. Crie uma acima e adicione conversas pelo menu de contexto."
-
-msgid "No receipts were recorded for this message. Details are available for messages sent from now on."
-msgstr "Nenhuma confirmação foi registrada para esta mensagem. Os detalhes ficam disponíveis para mensagens enviadas daqui em diante."
-
-msgid "Opens the Locked tab on this computer. It hides chats, it does not encrypt them."
-msgstr "Abre a aba Trancadas neste computador. Isso oculta as conversas, não as criptografa."
-
-msgid "Photos, videos, stickers and files {account} downloaded to this computer. Clearing them keeps your messages; attachments download again when you open them."
-msgstr "Fotos, vídeos, figurinhas e arquivos que {account} baixou para este computador. Limpá-los mantém suas mensagens; os anexos podem ser baixados de novo ao abrir."
-
 msgid "Save all messages stored on this computer. Missing history and attachments will not be downloaded."
 msgstr "Salva todas as mensagens armazenadas neste computador. Histórico e anexos não baixados não serão baixados agora."
 
 msgid "Set chat wallpaper"
 msgstr "Definir papel de parede da conversa"
 
-msgid "Short links only open online. Paste the full map link or the coordinates."
-msgstr "Links curtos só abrem online. Cole o link completo do mapa ou as coordenadas."
-
-msgid "Some receipts for this message were not recorded. Details are complete for messages sent from now on."
-msgstr "Algumas confirmações desta mensagem não foram registradas. Os detalhes completos valem para mensagens enviadas daqui em diante."
-
 msgid "Status"
 msgstr "Status"
 
 msgid "Stop"
 msgstr "Parar"
-
-msgid "System is your desktop's interface font. Inter looks the same on every computer."
-msgstr "Sistema usa a fonte padrão da sua área de trabalho. Inter tem a mesma aparência em qualquer computador."
-
-msgid "The current link will stop working, and nobody can join with it any more. A new link replaces it."
-msgstr "O link atual deixará de funcionar e ninguém mais poderá entrar por ele. Um novo link será gerado no lugar."
-
-msgid "This clears every message in your chat with {name}, including downloaded media, on this computer and on your phone. The chat itself stays. It cannot be undone."
-msgstr "Isso apaga todas as mensagens da conversa com {name}, incluindo mídias baixadas, neste computador e no celular. A conversa permanece. Não pode ser desfeito."
-
-msgid "This deletes \"{name}\" and its stickers from this computer. To use it again, import it again."
-msgstr "Isso remove \"{name}\" e suas figurinhas deste computador. Para usar novamente, importe o pacote outra vez."
-
-msgid "This deletes the photos, videos, stickers and files {account} downloaded to this computer. Messages stay, and attachments download again when you open them, while WhatsApp still has them."
-msgstr "Isso apaga as fotos, vídeos, figurinhas e arquivos que {account} baixou neste computador. As mensagens permanecem e os anexos podem ser baixados novamente enquanto estiverem no WhatsApp."
-
-msgid "This deletes your chat with {name}, including all messages, on this computer and on your phone. It cannot be undone."
-msgstr "Isso apaga a conversa com {name}, incluindo todas as mensagens, neste computador e no celular. Não pode ser desfeito."
-
-msgid "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended."
-msgstr "Este é um cliente não oficial. O uso pode violar os termos de serviço do WhatsApp e levar à suspensão da conta."
-
-msgid "This moves the chat to the Locked tab, hiding it from the normal chat list, search, unread badges, and notifications. The lock status also syncs to your phone. Open Locked with a separate local ZapFast code to read it."
-msgstr "Isso move a conversa para a aba Trancadas, ocultando-a da lista normal, da busca, dos contadores de não lidas e das notificações. O status de bloqueio também é sincronizado com seu celular. Abra Trancadas com um código local separado do ZapFast para ler."
-
-msgid "This removes the device from WhatsApp and deletes the chats stored here. You can link again with a new code."
-msgstr "Remove este dispositivo do WhatsApp e apaga as conversas salvas aqui. Você pode conectar novamente com um novo código."
-
-msgid "This removes the message from your phone and linked devices. Other people keep their copy. Connect to WhatsApp to delete it. This cannot be undone."
-msgstr "Remove a mensagem do seu celular e dos seus dispositivos conectados. Outras pessoas mantêm a cópia delas. Conecte-se ao WhatsApp para apagar. Não pode ser desfeito."
-
-msgid "This removes these messages from your phone and linked devices. Other people keep their copy. Connect to WhatsApp to delete them. This cannot be undone."
-msgstr "Remove essas mensagens do seu celular e dos seus dispositivos conectados. Outras pessoas mantêm a cópia delas. Conecte-se ao WhatsApp para apagar. Não pode ser desfeito."
-
-msgid "This unlinks the number on this computer and deletes its local chats. Other accounts stay."
-msgstr "Desconecta o número neste computador e apaga suas conversas locais. As outras contas permanecem."
-
-msgid "Time without using ZapFast, also counted while it is in the tray. Ctrl+Shift+L locks it at once."
-msgstr "Tempo sem usar o ZapFast, contado também na bandeja do sistema. Ctrl+Shift+L bloqueia imediatamente."
 
 msgid "Unblock"
 msgstr "Desbloquear"
@@ -6066,26 +5961,11 @@ msgstr "Desbloquear {name}? Vocês poderão voltar a trocar mensagens e chamadas
 msgid "Voice message playing in {chat}"
 msgstr "Mensagem de voz reproduzindo em {chat}"
 
-msgid "WhatsApp did not answer in time. If the group does not appear shortly, try again."
-msgstr "O WhatsApp não respondeu a tempo. Se o grupo não aparecer em breve, tente novamente."
-
 msgid "Windows · MSI Installer ({arch})"
 msgstr "Windows · Instalador MSI ({arch})"
 
 msgid "Windows · Portable (.zip, {arch})"
 msgstr "Windows · Portátil (.zip, {arch})"
-
-msgid "Without the password, the only way back in is to unlink. This removes the device from WhatsApp, deletes the chats stored here, and turns the app lock off. You can link again with a new code."
-msgstr "Sem a senha, a única forma de entrar novamente é desconectar o dispositivo. Isso remove o aparelho do WhatsApp, apaga as conversas locais e desativa o bloqueio do app."
-
-msgid "You still choose when to restart. Package managers and Flatpak update ZapFast themselves."
-msgstr "Você ainda escolhe quando reiniciar. Gerenciadores de pacotes e Flatpak atualizam o ZapFast por conta própria."
-
-msgid "You will not receive new messages. The local history stays on this computer."
-msgstr "Você não receberá novas mensagens. O histórico local permanece neste computador."
-
-msgid "ZapFast keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old ZapFast entry under Linked devices on your phone."
-msgstr "O ZapFast guarda o arquivo ilegível separado, cria um novo e pede para parear novamente. O novo pareamento traz o histórico recente do celular. Depois, remova a entrada antiga em Aparelhos conectados no celular."
 
 msgid "add group members"
 msgstr "adicionar membros ao grupo"
@@ -6111,12 +5991,6 @@ msgstr "som"
 msgid "wallpaper colour"
 msgstr "cor do papel de parede"
 
-msgid "{caller} is calling you and others. ZapFast can't join group calls yet: answer on your phone."
-msgstr "{caller} está ligando para você e outras pessoas. O ZapFast ainda não entra em chamadas em grupo: atenda no celular."
-
-msgid "{caller} is calling {group}. ZapFast can't join group calls yet: answer on your phone."
-msgstr "{caller} está ligando em {group}. O ZapFast ainda não entra em chamadas em grupo: atenda no celular."
-
 msgid "{distro} · .deb package ({arch})"
 msgstr "{distro} · Pacote .deb ({arch})"
 
@@ -6128,15 +6002,6 @@ msgstr "{distro} · Binário local ({arch})"
 
 msgid "{messages} messages, {files} attachments; {missing} unavailable"
 msgstr "{messages} mensagens, {files} anexos; {missing} indisponíveis"
-
-msgid "{names} could not be added to the group. Their privacy settings may not allow it."
-msgstr "Não foi possível adicionar {names} ao grupo. As configurações de privacidade podem não permitir."
-
-msgid "{names} could not be added to the group. Their privacy settings may not allow it. You can send them the invite link."
-msgstr "Não foi possível adicionar {names} ao grupo. As configurações de privacidade podem não permitir. Você pode enviar o link de convite."
-
-msgid "{name} will no longer receive messages from {group}. You can add them again later."
-msgstr "{name} não receberá mais mensagens de {group}. Você pode adicioná-lo novamente depois."
 
 msgid "Loading older messages from your phone…"
 msgstr "Carregando mensagens antigas do seu celular…"

@@ -269,7 +269,8 @@ fn probe_video_info_ffmpeg(source: &Path) -> (Option<f32>, bool) {
                 }
             }
         }
-        if line.contains("Stream #") && line.contains("Audio:") {
+        const STREAM_MARKER: &str = "Stream #";
+        if line.contains(STREAM_MARKER) && line.contains("Audio:") {
             has_audio = true;
         }
     }
@@ -662,9 +663,10 @@ fn attach_metadata(
     emojis: &[String],
     sound_sha256: Option<String>,
 ) -> Vec<u8> {
+    const DEFAULT_PACK_NAME: &str = "ZapFast Plus";
     let trimmed = pack_name.trim();
     let name = if trimmed.is_empty() {
-        "ZapFast Plus"
+        DEFAULT_PACK_NAME
     } else {
         trimmed
     };
